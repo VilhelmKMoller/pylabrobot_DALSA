@@ -219,6 +219,8 @@ class EVOBackend(TecanLiquidHandler):
   # (site, column, row, tips, Z) after a successful liha_mix; any other LiHa operation clears it
   _liha_mixed: Optional[tuple] = None
   _liha_last_stride: int = 1
+  # True when the last setup() left the arms as they were because they were all initialized.
+  initialization_skipped: bool = False
 
   def __init__(
     self,
@@ -367,19 +369,74 @@ class EVOBackend(TecanLiquidHandler):
   def serialize(self) -> dict:
     return {**super().serialize(), **self.io.serialize()}
 
-  async def setup(self, skip_initialization: bool = False):
-    """Connect and initialize all arms (homing, parking, LiHa flush, MCA plunger).
+  # REE axis codes (letter - 64) that leave an arm initialized: no error, or the last liquid / clot /
+  # tip error, which stays in the register while the arm itself is fine (LIHA_RAISE_Z_AFTER; RoMa 9
+  # plate not fetched; MCA 25 tips not fetched). EVOware logs of three EVOs show "@@@IIIIIIII" etc.
+  # on running instruments and "GGGGG" (7, not initialized) after power-on. Anything else, e.g.
+  # A (1, initialization failed), J (10, drive no load: position lost) or an unknown code, needs
+  # initialization.
+  ARM_INITIALIZED_CODES = {
+    LIHA: frozenset({0}) | LIHA_RAISE_Z_AFTER,
+    MCA: frozenset({0, 25}),
+    ROMA: frozenset({0, 9}),
+  }
+
+  async def arm_initialized(self, module: str) -> Optional[bool]:
+    """Whether the arm at ``module`` reports every axis initialized (REE, read-only).
+
+    None if the arm is not installed (error 5). EVOware reads REE at startup the same way and does
+    not initialize arms that are already initialized.
+    """
+    try:
+      resp = await self.send_command(module, command="REE")
+    except TecanError as e:
+      if e.error_code == 5:
+        return None
+      raise
+    data = resp.get("data") if resp else None
+    text = data[0] if data else None
+    if not isinstance(text, str) or not text or not all("@" <= c <= "_" for c in text):
+      return False
+    return all(ord(c) - 64 in self.ARM_INITIALIZED_CODES[module] for c in text)
+
+  async def setup(self, skip_initialization: bool = False, force_initialization: bool = False):
+    """Connect, and initialize the arms unless they are all initialized already.
+
+    The arms' error registers (REE) are read first. When every installed arm reports itself
+    initialized (``ARM_INITIALIZED_CODES``), nothing moves: setup only reads the configuration, as
+    for ``skip_initialization`` (``initialization_skipped`` is then True). Otherwise all arms get
+    the full initialization (``initialize``: homing, parking, LiHa flush, MCA plunger) in its
+    validated order; an arm is never initialized on its own, since its homing could meet an
+    initialized neighbour that is not parked.
 
     Args:
-      skip_initialization: only connect and read the arm configuration, without
-        any motion. For an instrument that is already initialized since power-on.
+      skip_initialization: only connect and read the arm configuration, without any motion,
+        whatever the arms report.
+      force_initialization: always run the full initialization, even when every arm reports
+        itself initialized.
     """
+    if skip_initialization and force_initialization:
+      raise ValueError("skip_initialization and force_initialization exclude each other")
 
     await super().setup()
+    self.initialization_skipped = False
 
     if skip_initialization:
       await self._connect_without_initialization()
       return
+    if not force_initialization:
+      states = {m: await self.arm_initialized(m) for m in (EVOBackend.LIHA, EVOBackend.MCA, EVOBackend.ROMA)}
+      installed = {m: ok for m, ok in states.items() if ok is not None}
+      if installed and all(installed.values()):
+        logging.getLogger(__name__).info(
+          "All arms report themselves initialized (%s); not initializing again. Use "
+          "setup(force_initialization=True) for a full initialization.",
+          ", ".join(sorted(installed)),
+        )
+        await self._connect_without_initialization()
+        self.initialization_skipped = True
+        return
+      logging.getLogger(__name__).info("Arm initialization states %s: full initialization", states)
     await self.initialize()
 
   async def initialize(self):

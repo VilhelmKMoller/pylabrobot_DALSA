@@ -133,6 +133,70 @@ class EVOSetupTests(unittest.IsolatedAsyncioTestCase):
     await lh.stop()
     self.backend.io.stop.assert_awaited_once()
 
+  # -- skip initialization when the arms report themselves initialized (REE) -----------------
+
+  def _ree(self, liha="@@@@@@@@@@@", mca="@@@@@", roma="@@@@@"):
+    """Replies as on this EVO, with REE per arm (None = arm not installed: error 5)."""
+    ree = {EVOBackend.LIHA: liha, EVOBackend.MCA: mca, EVOBackend.ROMA: roma}
+    self.backend.set_deck(EVO200Deck())
+
+    async def reply(module, command, params=None, **kwargs):
+      if command == "REE":
+        if ree.get(module) is None:
+          raise TecanError("Device not implemented", module, 5)
+        return {"data": [ree[module]]}
+      if command == "RFV" and module in ree and ree[module] is None:
+        raise TecanError("Device not implemented", module, 5)
+      return await self._reply(module, command, params)
+
+    self.backend.send_command.side_effect = reply
+
+  def _commands(self):
+    return {c.kwargs.get("command") for c in self.backend.send_command.await_args_list}
+
+  async def test_initialized_arms_are_not_initialized_again(self):
+    # REE as EVOware logs it for a running EVO; liquid/tip errors stay in the register (I = 9).
+    self._ree(liha="@@@IIIIIIII", roma="@@@@I")
+    lh = LiquidHandler(backend=self.backend, deck=EVO200Deck())
+    await lh.setup()
+    self.assertTrue(self.backend.initialization_skipped)
+    self.assertTrue(self._commands() <= {"REE", "RFV", "RNT", "RPX", "RPY", "RPZ"}, self._commands())
+    self.assertTrue(self.backend.liha_connected and self.backend.mca_connected)
+    self.assertTrue(self.backend.roma_connected)
+    self.assertEqual(self.backend.num_channels, 8)
+
+  async def test_an_uninitialized_arm_runs_the_full_initialization(self):
+    for ree in ({"roma": "GGGGG"}, {"liha": "GGGGGGGGGGG"}, {"mca": "@@J@@"}, {"liha": "@@@A@@@@@@@"},
+                {"roma": "@@@@?"}):
+      with self.subTest(ree=ree):
+        self.backend.send_command.reset_mock()
+        self._ree(**ree)
+        await self.backend.setup()
+        self.assertFalse(self.backend.initialization_skipped)
+        commands = self.backend.send_command.await_args_list
+        for module in (EVOBackend.LIHA, EVOBackend.MCA, EVOBackend.ROMA):
+          self.assertIn(call(module, command="PIA"), commands)
+        self.assertIn("PID", self._commands())
+
+  async def test_force_initialization(self):
+    self._ree()
+    await self.backend.setup(force_initialization=True)
+    self.assertFalse(self.backend.initialization_skipped)
+    for module in (EVOBackend.LIHA, EVOBackend.MCA, EVOBackend.ROMA):
+      self.assertIn(call(module, command="PIA"), self.backend.send_command.await_args_list)
+
+  async def test_absent_arm_does_not_prevent_skipping(self):
+    self._ree(mca=None)
+    await self.backend.setup()
+    self.assertTrue(self.backend.initialization_skipped)
+    self.assertFalse(self.backend.mca_connected)
+    self.assertTrue(self.backend.liha_connected and self.backend.roma_connected)
+
+  async def test_skip_and_force_together_are_refused(self):
+    with self.assertRaises(ValueError):
+      await self.backend.setup(skip_initialization=True, force_initialization=True)
+    self.backend.send_command.assert_not_awaited()
+
   async def test_skip_initialization_sends_reports_only(self):
     async def reply(module, command, params=None, **kwargs):
       if command == "RNT":
