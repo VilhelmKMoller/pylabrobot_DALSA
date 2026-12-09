@@ -32,11 +32,12 @@ class EVOSetupTests(unittest.IsolatedAsyncioTestCase):
     ])
 
   async def test_mca_parking_sends_operator_validated_sequence(self):
-    # Operator visually validated this sequence during lh.setup() (operator_decisions.md).
-    await self.backend._park_mca()
+    # Operator visually validated this sequence during lh.setup() (operator_decisions.md); the
+    # park X comes from x_layout.park_x_targets since 2026-12-09 (was 6000).
+    await self.backend._park_mca(13348)
     self.assertEqual(self.backend.send_command.await_args_list, [
       call(EVOBackend.MCA, command="PIA"),
-      call(EVOBackend.MCA, command="PAA", params=[6000, 1000, None]),
+      call(EVOBackend.MCA, command="PAA", params=[13348, 1000, None]),
       call(EVOBackend.MCA, command="BMA", params=[0, 0, 0]),
     ])
 
@@ -65,21 +66,52 @@ class EVOSetupTests(unittest.IsolatedAsyncioTestCase):
     self.assertFalse(await self.backend.setup_arm(EVOBackend.MCA))
     self.assertEqual(self.backend.send_command.await_count, 1)
 
-  async def test_full_lh_setup_reaches_all_arms_and_flush(self):
-    async def reply(module, command, params=None, **kwargs):
-      if command == "RNT":
-        return {"data": [8]}
-      if command == "RPA":
-        return {"data": [6000, 1000, 2370, 690]}
-      if command == "RPX":
-        return {"data": [13559 if params == [5] else (9000 if module == "C1" else 45)]}
-      if command == "RPY":
-        return {"data": [2825] * 8}
-      if command == "RPZ":
-        return {"data": [2100] * 8}
-      return {"data": []}
+  @staticmethod
+  async def _reply(module, command, params=None, **kwargs):
+    """Reports as on this EVO (EVOware log 2026-11-17): X ranges RoMa 17288, LiHa 13559, MCA
+    15371."""
+    if command == "RNT":
+      return {"data": [8]}
+    if command == "RPA":
+      return {"data": [15371, 2942, 2370, 1284] if params == [5] else [6000, 1000, 2370, 690]}
+    if command == "RPX":
+      if params == [5]:
+        return {"data": [17288 if module == "C1" else 13559]}
+      return {"data": [9000 if module == "C1" else 45]}
+    if command == "RPY":
+      return {"data": [2825] * 8}
+    if command == "RPZ":
+      return {"data": [2100] * 8}
+    return {"data": []}
 
-    self.backend.send_command.side_effect = reply
+  def _park_moves(self):
+    return [c for c in self.backend.send_command.await_args_list
+            if c.kwargs.get("command") in ("SAA", "PAA")]
+
+  async def test_setup_parks_from_the_firmware_x_ranges(self):
+    self.backend.send_command.side_effect = self._reply
+    lh = LiquidHandler(backend=self.backend, deck=EVO200Deck())
+    await lh.setup()
+    moves = self._park_moves()
+    roma = [c for c in moves if c.kwargs.get("command") == "SAA"]
+    self.assertEqual(roma[0].kwargs["params"][1], 15788)  # 17288 - 1500
+    self.assertIn(call(EVOBackend.MCA, command="PAA", params=[13348, 1000, None]), moves)
+    # RoMa (rightmost) is parked before the MCA moves towards it.
+    self.assertLess(moves.index(roma[0]),
+                    moves.index(call(EVOBackend.MCA, command="PAA", params=[13348, 1000, None])))
+    await lh.stop()
+
+  async def test_setup_refuses_a_deck_of_another_evo_size_before_parking(self):
+    from pylabrobot.resources import EVO150Deck
+
+    self.backend.send_command.side_effect = self._reply
+    lh = LiquidHandler(backend=self.backend, deck=EVO150Deck())
+    with self.assertRaisesRegex(ValueError, "EVO"):
+      await lh.setup()
+    self.assertEqual(self._park_moves(), [])
+
+  async def test_full_lh_setup_reaches_all_arms_and_flush(self):
+    self.backend.send_command.side_effect = self._reply
     lh = LiquidHandler(backend=self.backend, deck=EVO200Deck())
     await lh.setup()
     self.assertTrue(lh.setup_finished)

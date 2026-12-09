@@ -30,6 +30,7 @@ from pylabrobot.legacy.liquid_handling.backends.tecan.liha_firmware import LihaF
 from pylabrobot.legacy.liquid_handling.backends.tecan.liha_firmware_commands import (
   COMMANDS as LIHA_COMMANDS,
 )
+from pylabrobot.legacy.liquid_handling.backends.tecan import x_layout
 from pylabrobot.legacy.liquid_handling.errors import ChannelizedError
 from pylabrobot.resources.errors import HasTipError, NoTipError
 from pylabrobot.resources.itemized_resource import ItemizedResource
@@ -51,6 +52,7 @@ from pylabrobot.legacy.liquid_handling.standard import (
 from pylabrobot.resources import (
   Coordinate,
   Resource,
+  TecanDeck,
   TecanPlateCarrier,
   TecanTip,
   Tip,
@@ -387,17 +389,26 @@ class EVOBackend(TecanLiquidHandler):
     self._mca_connected = await self.setup_arm(EVOBackend.MCA)
     self._roma_connected = await self.setup_arm(EVOBackend.ROMA)
 
-    if self.roma_connected:  # position_initialization_x in reverse order from setup_arm
+    # Park X from the firmware X ranges (they depend on the EVO size and the installed arms),
+    # checked against the deck and the measured arm separations before anything is parked.
+    roma_range = mca_range = None
+    if self.roma_connected:
       self.roma = RoMa(self, EVOBackend.ROMA)
+      roma_range = await self.roma.report_x_param(5)
+      self._check_deck_size(roma_range)
+    if self.mca_connected:
+      self.mca = Mca(self, EVOBackend.MCA)
+      mca_range = await self.mca.report_x_param(5)
+    park_x = x_layout.park_x_targets(roma_range, mca_range)
+
+    if self.roma_connected:  # position_initialization_x in reverse order from setup_arm
       await self.roma.position_initialization_x()
-      # move to home position (TBD) after initialization
-      await self._park_roma()
+      # RoMa first: it is rightmost, so the MCA then parks towards a parked RoMa.
+      await self._park_roma(park_x["roma"])
 
     self._head96_installed = self.mca_connected
     if self.mca_connected:
-      self.mca = Mca(self, EVOBackend.MCA)
-      # move to home position (TBD) after initialization
-      await self._park_mca()
+      await self._park_mca(park_x["mca"])
       # PIA does not initialize the plunger (MCA manual p.34); EVOware runs PID here.
       await self.mca_initialize_head_drive()
 
@@ -471,14 +482,28 @@ class EVOBackend(TecanLiquidHandler):
     await self.liha.set_z_travel_height([self._z_range] * self.num_channels)
     await self.liha.position_absolute_all_axis(45, 1031, 90, [self._z_range] * self.num_channels)
 
-  async def _park_roma(self):
-    await self.roma.set_vector_coordinate_position(1, 9000, 2000, 2464, 1800, None, 1, 0)
+  def _check_deck_size(self, roma_range: int) -> None:
+    """Refuse a Tecan deck of another EVO size than the instrument (from the RoMa's X range)."""
+    deck = getattr(self, "_deck", None)
+    instrument_size_x = x_layout.evo_size_from_roma_range(roma_range)
+    if not isinstance(deck, TecanDeck) or instrument_size_x is None:
+      return
+    if deck.get_absolute_size_x() != instrument_size_x:
+      raise ValueError(
+        f"The deck is {deck.get_absolute_size_x()} mm wide but the instrument is an EVO with a "
+        f"{instrument_size_x} mm deck (RoMa X range {roma_range}); use the matching "
+        "EVO100Deck / EVO150Deck / EVO200Deck."
+      )
+
+  async def _park_roma(self, x: int):
+    """Park the RoMa at X (``x_layout.park_x_targets``); Y, Z, R as before."""
+    await self.roma.set_vector_coordinate_position(1, x, 2000, 2464, 1800, None, 1, 0)
     await self.roma.action_move_vector_coordinate_position()
 
-  async def _park_mca(self):
-    """Run the existing MCA parking command sequence."""
+  async def _park_mca(self, x: int):
+    """Run the existing MCA parking command sequence, at X (``x_layout.park_x_targets``)."""
     await self.send_command(EVO.MCA, command="PIA")
-    await self.send_command(EVO.MCA, command="PAA", params=[6000, 1000, None])
+    await self.send_command(EVO.MCA, command="PAA", params=[x, 1000, None])
     await self.send_command(EVO.MCA, command="BMA", params=[0, 0, 0])
 
 

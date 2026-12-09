@@ -217,6 +217,8 @@ class RoMaAsArmTests(unittest.IsolatedAsyncioTestCase):
     async def send_command(module, command, params=None):
       if module in absent and command in ("PIA", "PIB"):
         raise TecanError("Device not implemented", module, 5)
+      if module == EVOBackend.ROMA and command == "RPX" and params == [5]:
+        return {"data": [11285]}  # RoMa X range on an EVO 150 (1315 mm deck)
       return {"data": [8] if command == "RNT" else [2100]}
 
     evo.send_command = send_command  # type: ignore[method-assign,assignment]
