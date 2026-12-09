@@ -2,7 +2,7 @@
 # pylint: disable=invalid-name
 # pylint: disable=line-too-long
 from collections import OrderedDict
-from typing import Dict, Optional, Sequence
+from typing import Dict, Optional, Sequence, Tuple
 
 from pylabrobot.resources.tecan.tecan_resource import TecanResource
 from pylabrobot.resources.tip_rack import TipRack, TipSpot
@@ -89,7 +89,13 @@ class TecanTipRack(TipRack, TecanResource):
     ordering: Optional[OrderedDict[str, str]] = None,
     category: str = "tecan_plate",
     model: Optional[str] = None,
+    evoware_name: Optional[str] = None,
+    liha_offset: Optional[Sequence[int]] = None,
+    conductive_columns: Optional[Sequence[int]] = None,
   ):
+    """``evoware_name``, ``liha_offset`` and ``conductive_columns`` are instrument data for a
+    rack used on a specific EVO (see ``DiTi_1000ul_LiHa_box``); they are serialized when set, so a
+    saved deck keeps its measured corrections."""
     super().__init__(
       name,
       size_x,
@@ -105,15 +111,27 @@ class TecanTipRack(TipRack, TecanResource):
     self.z_dispense = z_dispense
     self.z_max = z_max
     self.area = area
+    self.evoware_name = evoware_name
+    self.liha_offset: Optional[Tuple[int, ...]] = (
+      tuple(liha_offset) if liha_offset is not None else None
+    )
+    self.conductive_columns: Optional[Tuple[int, ...]] = (
+      tuple(conductive_columns) if conductive_columns is not None else None
+    )
 
   def serialize(self) -> dict:
-    return {
+    data = {
       **super().serialize(),
       "z_start": self.z_start,
       "z_dispense": self.z_dispense,
       "z_max": self.z_max,
       "area": self.area,
     }
+    for key in ("evoware_name", "liha_offset", "conductive_columns"):
+      value = getattr(self, key)
+      if value is not None:
+        data[key] = list(value) if isinstance(value, tuple) else value
+    return data
 
 
 def DiTi_100ul_Te_MO(name: str) -> TecanTipRack:
@@ -1872,13 +1890,13 @@ def DiTi_1000ul_LiHa_box(
   """
   rack = DiTi_1000ul_LiHa(name)
   rack.model = LIHA_1000UL_BOX_MODEL
-  rack.evoware_name = "DiTi 1000ul LiHa"  # type: ignore[attr-defined]
-  rack.liha_offset = (30, 0, -83)  # type: ignore[attr-defined]
+  rack.evoware_name = "DiTi 1000ul LiHa"
+  rack.liha_offset = (30, 0, -83)
   if conductive_columns is not None:
     columns = set(conductive_columns)
     if not columns <= set(range(1, 13)):
       raise ValueError(f"conductive_columns must be within 1..12, got {sorted(columns)}")
-    rack.conductive_columns = tuple(sorted(columns))  # type: ignore[attr-defined]
+    rack.conductive_columns = tuple(sorted(columns))
     for index, spot in enumerate(rack.get_all_items()):
       column = index // rack.num_items_y + 1  # items are column-major
 
