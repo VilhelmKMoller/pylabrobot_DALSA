@@ -40,6 +40,9 @@ MCA_ERRORS = {
   16: "Sub-device error",
   25: "Tips not fetched",
   26: "Plunger blocked",
+  # Not in the manual: the door interlock, as for the LiHa (LIHA_ERRORS[250]); EVOware logs
+  # "* W1,250,Command blocked due open doorlocks" for an MCA PAA on this EVO (2025-10-01).
+  250: "Command blocked due open doorlocks",
 }
 
 
@@ -229,6 +232,7 @@ def error_code_to_exception(module: str, error_code: int) -> TecanError:
       25: "Download Error",
       28: "Sub device error",
       30: "Invalid servo version",
+      250: "Command blocked due open doorlocks",  # door interlock, as LIHA_ERRORS[250]
     }
 
   elif module == "W1":

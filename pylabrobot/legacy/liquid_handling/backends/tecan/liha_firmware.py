@@ -52,7 +52,9 @@ PLLD_DETECTION_MODES = range(10, 17)
 
 # Read-only reports sent after a LiHa error (see LihaFirmware.execute). EVOware sends REE after
 # 9/10/11/12/24 and RTS after 25/26/27 (AuditTrail logs); REE is extended here to the other
-# axis-specific codes. RDS after 28 follows the spec (EVOware never got a 28 in its logs).
+# axis-specific codes. RDS after 28: EVOware sends it first after 28 (41 of 78 errors on LHA-013 /
+# LHA-015; this EVO never logged a 28). EVOware also reads REE after RTS for 25/26; RTS's tip mask
+# is what the backend uses, so only RTS is read here.
 REPORT_AXES_AFTER = frozenset({1, 7, 9, 10, 11, 12, 18, 19, 20, 21, 22, 23, 24, 29, 30, 31})
 REPORT_TIPS_AFTER = frozenset({25, 26, 27})
 REPORT_DILUTORS_AFTER = frozenset({28})

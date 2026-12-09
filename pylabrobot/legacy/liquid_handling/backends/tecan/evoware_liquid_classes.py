@@ -211,7 +211,7 @@ class LiquidClassLibrary:
       p = Path(f)
       if not p.exists():
         continue
-      for lc in _parse(p):
+      for lc in _parse(p).iter("LiquidClass"):  # CustomLCs.XML also holds an <EVOware> header
         classes[lc.get("name")] = (lc, p.name)  # later files (custom) override
     return cls(classes)
 

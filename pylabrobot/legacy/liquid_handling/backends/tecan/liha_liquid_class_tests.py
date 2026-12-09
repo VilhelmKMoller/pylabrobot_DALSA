@@ -255,6 +255,25 @@ class LibraryTests(unittest.TestCase):
     )
     self.assertEqual(fw.retract_speed(dispense=True), 500)
 
+  def test_names_are_the_liquid_classes_only(self):
+    # An instrument's CustomLCs.XML starts with an <EVOware> header element that has no name
+    # (all three logged EVOs); it must not become a class, or names() cannot sort.
+    import tempfile
+
+    with tempfile.TemporaryDirectory() as tmp:
+      custom = Path(tmp) / "CustomLCs.XML"
+      custom.write_text(
+        '<?xml version="1.0" encoding="utf-8"?>\n<LiquidClasses CustomizeCounter="1">\n'
+        "  <EVOware>Custom Liquidclasses</EVOware>\n"
+        '  <LiquidClass name="Custom A"><Global /></LiquidClass>\n</LiquidClasses>\n',
+        encoding="utf-8",
+      )
+      lib = LiquidClassLibrary.load(HERE / "evoware" / "DefaultLCs.XML", custom)
+    self.assertNotIn(None, lib.classes)
+    names = lib.names()
+    self.assertIn("Custom A", names)
+    self.assertIn("Water free dispense", names)
+
   def test_subclass_selection_and_refusals(self):
     self.assertEqual(self.lib.liha("Water free dispense", 15).volume_range, (3.0, 15.01))
     self.assertEqual(self.lib.liha("Water free dispense", 500).volume_range, (200.01, 1000.01))

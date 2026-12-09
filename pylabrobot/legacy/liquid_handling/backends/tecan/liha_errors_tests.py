@@ -79,6 +79,13 @@ class ErrorTableTests(unittest.TestCase):
     self.assertIs(type(error_code_to_exception("C1", 9)), TecanError)
     self.assertNotIsInstance(error_code_to_exception("W1", 25), TecanLihaError)
 
+  def test_door_lock_block_on_mca_and_roma(self):
+    # EVOware logs "* W1,250,Command blocked due open doorlocks" on this EVO (2025-10-01, MCA PAA).
+    for module in ("W1", "C1"):
+      exc = error_code_to_exception(module, 250)
+      self.assertNotIsInstance(exc, TecanLihaError)
+      self.assertEqual(exc.message, "Command blocked due open doorlocks")
+
   def test_decode_extended_errors_examples_from_logs(self):
     axes = decode_extended_errors("@@@IIWWWWIJ")
     self.assertEqual(list(axes)[:4], ["X", "Y", "Ys", "Z1"])
