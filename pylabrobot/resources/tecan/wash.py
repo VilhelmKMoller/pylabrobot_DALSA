@@ -6,8 +6,8 @@ from pylabrobot.resources.carrier import (
   create_resources,
 )
 from pylabrobot.resources.coordinate import Coordinate
-from pylabrobot.resources.tecan.tecan_resource import TecanResource
-from pylabrobot.resources.trash import Trash
+from pylabrobot.resources.tecan.tecan_resource import TecanResource, TipPositions
+from pylabrobot.resources.tecan.trash import TecanTrash
 
 
 class TecanWashStation(Carrier, TecanResource):
@@ -68,37 +68,86 @@ def Wash_Station(name: str) -> TecanWashStation:
         100.0,
         73.0,
       ],
+      name_prefix=name,
     ),
     model="Wash_Station",
   )
 
 
-def Wash_Station_Waste(name: str) -> Trash:
-  return Trash(name=name, size_x=12.0, size_y=100.0, size_z=140.0)
+def Wash_Station_Waste(name: str) -> TecanTrash:
+  """Wash waste trough; positions and heights from factory Carrier.cfg."""
+  return TecanTrash(
+    name=name,
+    size_x=12.0,
+    size_y=100.0,
+    size_z=140.0,
+    model="Wash_Station_Waste",
+    z_max=1290,
+    z_start=1110,
+    z_dispense=1290,
+    z_travel=970,
+    area=50.3,
+    tip_positions=TipPositions(1, 8, 6, 81.5, 6, 18.5),
+  )
 
 
-def Wash_Station_Cleaner_shallow(name: str) -> Trash:
-  return Trash(name=name, size_x=12.0, size_y=73.0, size_z=140.0)
+def Wash_Station_Cleaner_shallow(name: str) -> TecanTrash:
+  """Shallow wash cleaner; positions and heights from factory Carrier.cfg."""
+  return TecanTrash(
+    name=name,
+    size_x=12.0,
+    size_y=73.0,
+    size_z=140.0,
+    model="Wash_Station_Cleaner_shallow",
+    z_max=1350,
+    z_start=1110,
+    z_dispense=1140,
+    z_travel=970,
+    area=50.3,
+    tip_positions=TipPositions(1, 8, 6, 68, 6, 5),
+  )
 
 
-def Wash_Station_Cleaner_deep(name: str) -> Trash:
-  return Trash(name=name, size_x=12.0, size_y=73.0, size_z=140.0)
+def Wash_Station_Cleaner_deep(name: str) -> TecanTrash:
+  """Deep wash cleaner; positions and heights from factory Carrier.cfg."""
+  return TecanTrash(
+    name=name,
+    size_x=12.0,
+    size_y=73.0,
+    size_z=140.0,
+    model="Wash_Station_Cleaner_deep",
+    z_max=1950,
+    z_start=1110,
+    z_dispense=1140,
+    z_travel=970,
+    area=50.3,
+    tip_positions=TipPositions(1, 8, 6, 68, 6, 5),
+  )
 
 
-def Washstation_2Grid_DiTi_Waste(name: str) -> Trash:
+def Washstation_2Grid_DiTi_Waste(name: str) -> TecanTrash:
   """EVOware labware "Washstation 2Grid DiTi Waste": the LiHa DiTi waste chute of carrier
   "DiTi Waste 3 Trough + Wash" (site 7).
 
   Outline only (the site's 50 x 93 mm; EVOware's labware record has no usable size). The LiHa
   backend drops DiTis at EVOware's fixed chute position, not at this resource's PLR location.
+  Position and area are from factory Carrier.cfg. Heights are instrument-specific.
   """
-  return Trash(
-    name=name, size_x=50.0, size_y=93.0, size_z=40.0, model="Washstation_2Grid_DiTi_Waste"
+  return TecanTrash(
+    name=name,
+    size_x=50.0,
+    size_y=93.0,
+    size_z=40.0,
+    model="Washstation_2Grid_DiTi_Waste",
+    area=912,
+    tip_positions=TipPositions(1, 1, 25, 46.6, 25, 46.6, count=8),
   )
 
 
 def DiTi_Waste_3_Trough_Wash(name: str) -> TecanWashStation:
   """EVOware carrier "DiTi Waste 3 Trough + Wash" (Carrier.cfg id 322), two grids wide.
+
+  Geometry is from the instrument Carrier.cfg.
 
   Sites from Carrier.cfg (Tecan units / 10; PLR y = carrier depth - site y - site depth):
 

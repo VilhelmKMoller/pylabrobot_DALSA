@@ -8,7 +8,7 @@ from collections import OrderedDict
 from typing import Dict, Optional
 
 from pylabrobot.resources.plate import Lid, Plate
-from pylabrobot.resources.tecan.tecan_resource import TecanResource
+from pylabrobot.resources.tecan.tecan_resource import TecanResource, TipPositions
 from pylabrobot.resources.utils import create_ordered_items_2d
 from pylabrobot.resources.well import Well
 
@@ -31,6 +31,8 @@ class TecanPlate(Plate, TecanResource):
     category: str = "tecan_plate",
     lid: Optional[Lid] = None,
     model: Optional[str] = None,
+    z_travel: Optional[float] = None,
+    tip_positions: Optional[TipPositions] = None,
   ):
     super().__init__(
       name,
@@ -48,6 +50,8 @@ class TecanPlate(Plate, TecanResource):
     self.z_dispense = z_dispense
     self.z_max = z_max
     self.area = area
+    self.z_travel = z_travel
+    self.tip_positions = tip_positions
 
   def serialize(self) -> dict:
     return {
@@ -939,7 +943,7 @@ def Microplate_48_Well(name: str, with_lid: bool = False) -> TecanPlate:
 def Trough_300ml_MCA96(name: str) -> TecanPlate:
   """EVOware labware "Trough 300ml MCA96" (one reservoir for the 96-channel MCA).
 
-  Heights and area from EVOware Carrier.cfg (z_max 2034, z_start 1791,
+  Positions, heights and area from the instrument Carrier.cfg (z_max 2034, z_start 1791,
   z_dispense 1857, z_travel 1640, area 9760; Tecan units). The reservoir
   outline and height in PLR are approximate (SBS footprint).
   """
@@ -952,7 +956,9 @@ def Trough_300ml_MCA96(name: str) -> TecanPlate:
     z_start=1791.0,
     z_dispense=1857.0,
     z_max=2034.0,
+    z_travel=1640.0,
     area=9760.0,
+    tip_positions=TipPositions(12, 8, 12.8, 75.5, 116.3, 8.0),
     ordered_items=create_ordered_items_2d(
       Well,
       num_items_x=1,

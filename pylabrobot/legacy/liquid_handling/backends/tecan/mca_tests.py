@@ -1,8 +1,8 @@
 """MCA command plans vs. EVOware USB captures (golden tests, offline).
 
-Geometry comes from the instrument's EVOware configuration (``test_data/evoware``,
-a subset of its Carrier.cfg and evoware.inf); expected commands come from the
-USB captures in ``test_data/mca_captures``.
+Geometry comes from a PLR deck with the instrument's labware (``test_data/lab_labware``, generated
+from its Carrier.cfg); no EVOware file is read for positions. Expected commands come from the USB
+captures in ``test_data/mca_captures``.
 """
 
 import difflib
@@ -11,13 +11,20 @@ from pathlib import Path
 import unittest
 
 from pylabrobot.legacy.liquid_handling.backends.tecan import evoware_config, mca
-from pylabrobot.legacy.liquid_handling.backends.tecan.evoware_liquid_classes import LiquidClassLibrary
+from pylabrobot.legacy.liquid_handling.backends.tecan.deck_geometry import DeckGeometry
+from pylabrobot.legacy.liquid_handling.backends.tecan.labware_records import ArmOffsets
+from pylabrobot.legacy.liquid_handling.backends.tecan.test_data.lab_labware import (
+  DiTi_50ul_MCA96,
+  DiTi_200ul_MCA96,
+  Trough_300ml_MCA96,
+)
+from pylabrobot.legacy.liquid_handling.backends.tecan.test_data.lab_labware import (
+  _96_Well_DeepWell as DeepWell_96_Well,
+)
 from pylabrobot.resources import Coordinate, EVO200Deck
 from pylabrobot.resources.tecan import tip_creators
 from pylabrobot.resources.tecan.plate_carriers import MP_3Pos
-from pylabrobot.resources.tecan.plates import DeepWell_96_Well, Trough_300ml_MCA96
 from pylabrobot.resources.tecan.tip_carriers import MCA96_Carrier_4_pos
-from pylabrobot.resources.tecan.tip_racks import DiTi_50ul_MCA96, DiTi_200ul_MCA96
 
 DATA = Path(__file__).parent / "test_data"
 CAPTURES = DATA / "mca_captures"
@@ -26,11 +33,19 @@ TIP200 = "DiTi_200ul_MCA96_tip"
 TIP50 = "DiTi_50ul_MCA96_tip"
 
 
+MCA_OFFSETS = ArmOffsets(498, 305, 2105)
+
+
 def geometry():
+  return mca.McaGeometry(DeckGeometry(capture_deck()[0], {"MCA": MCA_OFFSETS}))
+
+
+def config_geometry():
+  """The same positions from the instrument's Carrier.cfg and evoware.inf."""
   return mca.McaGeometry(evoware_config.load(DATA / "evoware"))
 
 
-LIBRARY = LiquidClassLibrary.from_database(DATA / "evoware")
+LIBRARY = evoware_config.load_liquid_classes(DATA / "evoware")
 RACK = {TIP200: "DiTi 200ul MCA96", TIP50: "DiTi 50ul MCA96"}
 
 
@@ -46,7 +61,7 @@ def wire(plan):
   return [mca.format_command(c, p) for c, p in plan.commands]
 
 
-class _TipDiameter:
+class _TipDiameter(unittest.TestCase):
   """Give PLR's MCA96 tips a diameter for the duration of the tests."""
 
   def setUp(self):
@@ -92,6 +107,21 @@ def capture_deck(cleaning=False):
 
 
 TRAVEL = (6000, 1000, mca.Z_TRAVEL)  # head raised elsewhere
+
+
+class DeckMatchesCarrierCfgTests(_TipDiameter):
+  def test_positions_from_the_deck_equal_evoware(self):
+    """A deck of the instrument's labware gives the positions EVOware computes from its
+    Carrier.cfg and evoware.inf."""
+    cfg = config_geometry()
+    for cleaning in (False, True):
+      _, racks, rack50, dw, troughs = capture_deck(cleaning)
+      for r in [*racks.values(), rack50, *troughs.values(), *([dw] if dw else [])]:
+        self.assertEqual(self.geo.xy(r), cfg.xy(r), r.name)
+        for which in ("z_travel", "z_start", "z_dispense", "z_max"):
+          self.assertEqual(self.geo.z(r, which, 431), cfg.z(r, which, 431), (r.name, which))
+    for tip in (TIP200, TIP50):
+      self.assertEqual(self.geo.tip_length(tip), cfg.tip_length(tip))
 
 
 class ConfigTests(unittest.TestCase):

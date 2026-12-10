@@ -2477,6 +2477,8 @@ def DiTi_Nest_4_Pos_LiHa_10_F(name: str) -> TecanTipCarrier:
 def MCA96_Carrier_4_pos(name: str) -> TecanTipCarrier:
   """Tecan part no. 30020006 (EVOware "MCA96 Carrier 4 pos", carrier id 325).
 
+  Geometry is from the instrument Carrier.cfg.
+
   Same footprint as DiTi_SBS_4_Pos_MCA96 but with per-site X offsets (EVOware
   sites 1-4 at x 10.0/9.8/9.4/9.2 mm). Site index 0 is the front site (EVOware site 4).
   """

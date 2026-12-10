@@ -6,7 +6,11 @@ from pylabrobot.legacy.liquid_handling import LiquidHandler
 from pylabrobot.legacy.liquid_handling.backends.tecan import mca
 from pylabrobot.legacy.liquid_handling.backends.tecan.EVO_backend import EVOBackend
 from pylabrobot.legacy.liquid_handling.backends.tecan.errors import TecanError
-from pylabrobot.legacy.liquid_handling.backends.tecan.mca_tests import DATA, _TipDiameter, capture_deck
+from pylabrobot.legacy.liquid_handling.backends.tecan.mca_tests import (
+  _TipDiameter,
+  capture_deck,
+)
+from pylabrobot.resources import Coordinate
 
 
 class FakeController:
@@ -73,12 +77,12 @@ class McaBackendTests(_TipDiameter, unittest.IsolatedAsyncioTestCase):
     self.deck, self.racks, _, self.dw, _ = capture_deck()
     _, _, _, _, self.troughs = capture_deck(cleaning=True)
     self.backend = EVOBackend(diti_count=0)
-    self.backend.load_evoware_config(DATA / "evoware")
     self.fake = FakeController()
     self.backend.send_command = self.fake.send_command
     self.backend._head96_installed = True
     self.backend._num_channels = 8
     self.lh = LiquidHandler(backend=self.backend, deck=self.deck)
+    self.backend.set_deck(self.deck)  # as LiquidHandler.setup() does
     # set up LiquidHandler state without the hardware setup() of the backend
     self.lh.head96 = {}
     from pylabrobot.legacy.tip_tracker import TipTracker
@@ -219,10 +223,60 @@ class McaBackendTests(_TipDiameter, unittest.IsolatedAsyncioTestCase):
     self.fake.plunger = 50002  # reads -51002 instead of -51000
     await self.lh.aspirate96(self.dw, volume=100)
 
-  async def test_geometry_requires_evoware_config(self):
-    backend = EVOBackend()
-    with self.assertRaisesRegex(RuntimeError, "load_evoware_config"):
-      backend.mca_geometry
+  async def test_no_evoware_file_is_read(self):
+    from unittest.mock import patch
+
+    from pylabrobot.legacy.liquid_handling.backends.tecan import evoware_config
+
+    with patch.object(evoware_config, "load", side_effect=AssertionError("Carrier.cfg read")):
+      await self.lh.pick_up_tips96(self.racks[4])
+      await self.lh.aspirate96(self.dw, volume=100)
+      await self.lh.dispense96(self.dw, volume=100)
+      await self.lh.drop_tips96(self.racks[4])
+
+  async def test_factory_rack_with_correction_equals_lab_rack(self):
+    """PLR's factory rack plus this instrument's correction gives the commands of the rack
+    generated from the instrument's Carrier.cfg (the rack position is its A1)."""
+    from pylabrobot.legacy.liquid_handling.backends.tecan.deck_geometry import LabwareCorrection
+    from pylabrobot.resources.tecan.tip_racks import DiTi_200ul_MCA96 as factory_rack
+
+    deck, racks, _, _, _ = capture_deck()
+    site = racks[4].parent
+    assert site is not None
+    racks[4].unassign()
+    factory = factory_rack("factory")
+    site.assign_child_resource(factory)
+    corrected = EVOBackend(
+      labware_corrections={"factory": LabwareCorrection(dx=4.8, dy=-2.0, dz=9.0, arm="mca")}
+    )
+    corrected.set_deck(deck)
+    geo, lab = corrected.mca_geometry, self.backend.mca_geometry
+    self.assertEqual(geo.xy(factory), lab.xy(self.racks[4]))
+    for which in ("z_travel", "z_start", "z_max"):
+      self.assertEqual(geo.z(factory, which), lab.z(self.racks[4], which), which)
+
+  async def test_correction_name_wins_and_arms_are_separate(self):
+    from pylabrobot.legacy.liquid_handling.backends.tecan.deck_geometry import LabwareCorrection
+
+    rack = self.racks[4]
+    backend = EVOBackend(
+      labware_corrections={
+        rack.name: LabwareCorrection(dx=1.0, arm="mca"),
+        rack.model or "": LabwareCorrection(dx=5.0),
+      }
+    )
+    backend.set_deck(self.deck)
+    x0, y0 = self.backend.mca_geometry.xy(rack)
+    self.assertEqual(backend.mca_geometry.xy(rack), (x0 + 10, y0))
+    self.assertEqual(backend.labware_correction(rack, "liha"), Coordinate.zero())
+    self.assertEqual(backend.labware_correction(self.dw, "mca"), Coordinate.zero())
+
+  async def test_mca_offsets_are_a_backend_setting(self):
+    backend = EVOBackend(mca_offsets=(500, 300, 2100))
+    backend.set_deck(self.deck)
+    default = self.backend.mca_geometry.xy(self.racks[4])
+    moved = backend.mca_geometry.xy(self.racks[4])
+    self.assertEqual((moved[0] - default[0], moved[1] - default[1]), (2, -5))
 
   async def test_drop_into_trash_not_supported(self):
     await self.lh.pick_up_tips96(self.racks[4])

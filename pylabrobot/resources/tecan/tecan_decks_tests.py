@@ -196,16 +196,14 @@ if __name__ == "__main__":
 
 
 class InstrumentCorrectionSerializationTests(unittest.TestCase):
-  """A tip rack's instrument data (EVOware name, measured LiHa correction, conductive columns)
-  must survive a JSON round trip: losing ``liha_offset`` silently moves the LiHa back to the
-  uncorrected DiTi fetch position."""
+  """A tip rack's instrument data (EVOware name, conductive columns) must survive a JSON round
+  trip."""
 
   def test_liha_box_keeps_its_correction(self):
     from pylabrobot.resources.tecan.tip_racks import DiTi_1000ul_LiHa_box
 
     box = DiTi_1000ul_LiHa_box("box", conductive_columns=[1, 12])
     loaded = Resource.deserialize(json.loads(json.dumps(box.serialize())))
-    self.assertEqual(loaded.liha_offset, (30, 0, -83))
     self.assertEqual(loaded.evoware_name, "DiTi 1000ul LiHa")
     self.assertEqual(loaded.conductive_columns, (1, 12))
     self.assertTrue(loaded.get_item(0).get_tip().is_conductive)
@@ -214,5 +212,5 @@ class InstrumentCorrectionSerializationTests(unittest.TestCase):
   def test_plain_rack_serializes_without_instrument_data(self):
     rack = _deck().get_resource("tip_rack")
     data = rack.serialize()
-    for key in ("liha_offset", "evoware_name", "conductive_columns"):
+    for key in ("evoware_name", "conductive_columns"):
       self.assertNotIn(key, data)

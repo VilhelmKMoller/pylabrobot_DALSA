@@ -1,11 +1,13 @@
 """LiHa liquid classes against EVOware run logs and the instrument's DefaultLCs.XML."""
 
+import dataclasses
 import json
 import unittest
 import xml.etree.ElementTree as ET
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
+from pylabrobot.legacy.liquid_handling.backends.tecan import evoware_config
 from pylabrobot.legacy.liquid_handling.backends.tecan.evoware_liquid_classes import (
   LihaFirmwareValues,
   LiquidClassLibrary,
@@ -67,8 +69,8 @@ def load_cases():
 
 
 def case_values(xml: Dict[str, str], case) -> LihaFirmwareValues:
-  glob = ET.fromstring(xml[case["global"]])
-  sc = ET.fromstring(xml[case["subclass"]])
+  glob = evoware_config.global_lld_from_xml(ET.fromstring(xml[case["global"]]))
+  sc = evoware_config.liquid_subclass_from_xml(ET.fromstring(xml[case["subclass"]]))
   return LihaFirmwareValues(subclass_to_liha(case["class"], glob, sc), STEPS_PER_UL)
 
 
@@ -224,9 +226,14 @@ class GoldenLiquidClassTests(unittest.TestCase):
     self.assertGreater(simple, 55)
 
 
+def convert(xml: Dict[str, str], case, sc: ET.Element):
+  glob = evoware_config.global_lld_from_xml(ET.fromstring(xml[case["global"]]))
+  return subclass_to_liha("x", glob, evoware_config.liquid_subclass_from_xml(sc))
+
+
 class LibraryTests(unittest.TestCase):
   def setUp(self):
-    self.lib = LiquidClassLibrary.from_database(HERE / "evoware")
+    self.lib = evoware_config.load_liquid_classes(HERE / "evoware")
 
   def test_water_free_dispense_150ul(self):
     lc = self.lib.liha("Water free dispense", 150)
@@ -260,15 +267,19 @@ class LibraryTests(unittest.TestCase):
     # (all three logged EVOs); it must not become a class, or names() cannot sort.
     import tempfile
 
+    default = (HERE / "evoware" / "DefaultLCs.XML").read_text(encoding="utf-8-sig")
+    water = default[default.index('<LiquidClass name="Water free dispense"') :]
+    water = water[: water.index("</LiquidClass>") + len("</LiquidClass>")]
     with tempfile.TemporaryDirectory() as tmp:
       custom = Path(tmp) / "CustomLCs.XML"
       custom.write_text(
         '<?xml version="1.0" encoding="utf-8"?>\n<LiquidClasses CustomizeCounter="1">\n'
         "  <EVOware>Custom Liquidclasses</EVOware>\n"
-        '  <LiquidClass name="Custom A"><Global /></LiquidClass>\n</LiquidClasses>\n',
+        + water.replace('name="Water free dispense"', 'name="Custom A"', 1)
+        + "\n</LiquidClasses>\n",
         encoding="utf-8",
       )
-      lib = LiquidClassLibrary.load(HERE / "evoware" / "DefaultLCs.XML", custom)
+      lib = evoware_config.liquid_class_library(HERE / "evoware" / "DefaultLCs.XML", custom)
     self.assertNotIn(None, lib.classes)
     names = lib.names()
     self.assertIn("Custom A", names)
@@ -294,7 +305,7 @@ class LibraryTests(unittest.TestCase):
     assert node is not None
     node.set("position", "0")
     # parsed as unverified; the planners refuse it (liha_planner_tests.test_refusals)
-    lc = subclass_to_liha("x", ET.fromstring(xml[case["global"]]), sc)
+    lc = convert(xml, case, sc)
     self.assertEqual(lc.dispense_retract_position, "unverified dispense retract position 0")
     sc = ET.fromstring(xml[case["subclass"]])
     node = sc.find("Aspirate/Mix")
@@ -303,18 +314,37 @@ class LibraryTests(unittest.TestCase):
     node.set("volume", "100")
     node.set("cycles", "3")
     # Aspirate/Mix where the tips detect (position 0, offset 0) is parsed; elsewhere refused
-    lc = subclass_to_liha("x", ET.fromstring(xml[case["global"]]), sc)
+    lc = convert(xml, case, sc)
     self.assertEqual(lc.aspirate_mix, (100.0, 3))
     node.set("offset", "1")
     with self.assertRaisesRegex(NotImplementedError, "Aspirate/Mix"):
-      subclass_to_liha("x", ET.fromstring(xml[case["global"]]), sc)
+      convert(xml, case, sc)
     node.set("offset", "0")
     node = sc.find("Dispense/Mix")
     assert node is not None
     node.set("enabled", "True")
     with self.assertRaisesRegex(NotImplementedError, "Dispense/Mix"):
-      subclass_to_liha("x", ET.fromstring(xml[case["global"]]), sc)
+      convert(xml, case, sc)
 
 
 if __name__ == "__main__":
   unittest.main()
+
+
+class BuiltInDefaultsTests(unittest.TestCase):
+  def test_defaults_need_no_file(self):
+    lib = LiquidClassLibrary.defaults()
+    lc = lib.liha("Water free dispense", 150)
+    self.assertEqual((lc.name, lc.tip_type, lc.source), ("Water free dispense", "DiTi", "defaults"))
+    self.assertEqual(lib.mca("Water free dispense", 100).tip_type, "MCADiTi")
+
+  def test_class_object_and_custom_class(self):
+    lib = LiquidClassLibrary.defaults()
+    water = lib.get("Water free dispense")
+    # EVOware notes a customized class as '>> Water Mix Gentle <<\t11'; its XML name attribute
+    # reads with a space for the tab
+    custom = dataclasses.replace(water, name=">> Water Mix Gentle << 11")
+    lib.add(custom, "lab")
+    self.assertEqual(lib.liha(">> Water Mix Gentle <<\t11", 150).source, "lab")
+    other = dataclasses.replace(water, name="not in the library")
+    self.assertEqual(lib.liha(other, 150).name, "not in the library")

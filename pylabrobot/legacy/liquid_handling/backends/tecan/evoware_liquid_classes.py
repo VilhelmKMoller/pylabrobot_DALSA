@@ -1,5 +1,6 @@
-"""EVOware liquid classes (DefaultLCs.XML / CustomLCs.XML) for the MCA96 and the LiHa (see the LiHa
-section below for its conversions).
+"""EVOware liquid classes for the MCA96 and the LiHa: lookup by name and volume, and conversion of
+a sub-class (``evo_liquid_classes``) to firmware values (see the LiHa section below for its
+conversions). Tecan's default classes are built in (``LiquidClassLibrary.defaults()``).
 
 EVOware stores per liquid class and tip type ("MCADiTi" for MCA96 disposable
 tips) volume sub-classes with air gaps, speeds (uL/s), delays (ms), retract and
@@ -19,11 +20,18 @@ and stop ramps are not part of the XML: aspiration always uses 1152000/3200000;
 dispense ramps are known only for the speeds seen in captures (``DISPENSE_RAMPS``).
 """
 
-import re
-import xml.etree.ElementTree as ET
 from dataclasses import dataclass
-from pathlib import Path
-from typing import Dict, List, Optional, Tuple, Union
+from typing import Dict, Optional, Tuple, Union
+
+from pylabrobot.legacy.liquid_handling.backends.tecan.evo_liquid_classes import (
+  GlobalLLD,
+  LiquidClass,
+  LiquidSubClass,
+  PipettingValues,
+)
+from pylabrobot.legacy.liquid_handling.backends.tecan.evo_liquid_classes import (
+  LiquidClassLibrary as ModelLibrary,
+)
 
 STEPS_PER_UL = 200
 ASPIRATE_RAMPS = (1152000, 3200000)
@@ -119,35 +127,6 @@ class McaLiquidClass:
     return dispense_slp(self.single.dispense_speed)
 
 
-def _attr(element, path, name, cast=float):
-  node = element.find(path)
-  if node is None or node.get(name) is None:
-    raise ValueError(f"liquid class element {path}@{name} missing")
-  value = node.get(name)
-  return value == "True" if cast is bool else cast(value)
-
-
-def _mode(sc, mode: str) -> PipettingMode:
-  a, d, c = f"Aspirate/{mode}", f"Dispense/{mode}", f"Calibration/{mode}"
-  excess_unit = int(_attr(sc, f"{a}/Excess", "unit"))
-  if excess_unit != 0:
-    raise NotImplementedError("excess volume in % is not supported")
-  return PipettingMode(
-    lead_air_gap=_steps(_attr(sc, f"{a}/LAG", "volume")),
-    lead_speed=_steps(_attr(sc, f"{a}/LAG", "speed")),
-    trail_air_gap=_steps(_attr(sc, f"{a}/TAG", "volume")),
-    trail_speed=_steps(_attr(sc, f"{a}/TAG", "speed")),
-    aspirate_speed=_steps(_attr(sc, a, "speed")),
-    aspirate_delay_ms=int(_attr(sc, a, "delay")),
-    excess_ul=_attr(sc, f"{a}/Excess", "volume"),
-    dispense_speed=_steps(_attr(sc, d, "speed")),
-    dispense_delay_ms=int(_attr(sc, d, "delay")),
-    dispense_tag=_attr(sc, d, "tag", bool),
-    calibration_factor=_attr(sc, c, "factor"),
-    calibration_offset_ul=_attr(sc, c, "offset"),
-  )
-
-
 def _position(table, code, what, name):
   code = int(code)
   if code not in table:
@@ -155,99 +134,111 @@ def _position(table, code, what, name):
   return table[code]
 
 
-def subclass_to_mca(name: str, sc, source: str = "") -> McaLiquidClass:
-  if _attr(sc, "Aspirate/LLD", "detect", bool) or _attr(sc, "Dispense/LLD", "detect", bool):
-    raise NotImplementedError(f"{name}: the MCA96 has no liquid level detection")
-  return McaLiquidClass(
-    name=name,
-    tip_type=sc.get("tipType"),
-    volume_range=(float(sc.get("min")), float(sc.get("max"))),
-    single=_mode(sc, "Single"),
-    multi=_mode(sc, "Multi"),
-    aspirate_position=_position(
-      ASPIRATE_POSITIONS, _attr(sc, "Aspirate/LLD", "position"), "aspirate", name
-    ),
-    aspirate_offset=round(10 * _attr(sc, "Aspirate/LLD", "offset")),
-    aspirate_retract_position=_position(
-      ASPIRATE_RETRACT_POSITIONS,
-      _attr(sc, "Aspirate/Retract", "position"),
-      "aspirate retract",
-      name,
-    ),
-    aspirate_retract_offset=round(10 * _attr(sc, "Aspirate/Retract", "offset")),
-    aspirate_retract_z_speed=round(10 * _attr(sc, "Aspirate/Retract", "speed")),
-    dispense_position=_position(
-      DISPENSE_POSITIONS, _attr(sc, "Dispense/LLD", "position"), "dispense", name
-    ),
-    dispense_offset=round(10 * _attr(sc, "Dispense/LLD", "offset")),
-    dispense_retract_position=_position(
-      DISPENSE_RETRACT_POSITIONS,
-      _attr(sc, "Dispense/Retract", "position"),
-      "dispense retract",
-      name,
-    ),
-    dispense_retract_offset=round(10 * _attr(sc, "Dispense/Retract", "offset")),
-    dispense_retract_z_speed=round(10 * _attr(sc, "Dispense/Retract", "speed")),
-    source=source,
+def _typed_mca_mode(values: PipettingValues) -> PipettingMode:
+  """Convert model pipetting values to MCA firmware units."""
+  if values.excess_unit != 0:
+    raise NotImplementedError("excess volume in % is not supported")
+  return PipettingMode(
+    _steps(values.lead.volume),
+    _steps(values.lead.speed),
+    _steps(values.trail.volume),
+    _steps(values.trail.speed),
+    _steps(values.aspirate_speed),
+    values.aspirate_delay,
+    values.excess,
+    _steps(values.dispense_speed),
+    values.dispense_delay,
+    values.dispense_tag,
+    values.calibration.factor,
+    values.calibration.offset,
   )
 
 
-def _parse(path: Path):
-  text = path.read_text(encoding="utf-8-sig")
-  text = re.sub(r"<Signature [^>]*/>", "", text)  # signatures contain invalid XML char refs
-  return ET.fromstring(text)
+def _typed_mca(name: str, sc: LiquidSubClass, source: str) -> McaLiquidClass:
+  """Convert an immutable model subclass to an MCA liquid class."""
+  a, ar, d, dr = sc.aspirate_lld, sc.aspirate_retract, sc.dispense_lld, sc.dispense_retract
+  if a.detect or d.detect:
+    raise NotImplementedError(f"{name}: the MCA96 has no liquid level detection")
+  return McaLiquidClass(
+    name,
+    sc.tip_type,
+    (sc.min_volume, sc.max_volume),
+    _typed_mca_mode(sc.single),
+    _typed_mca_mode(sc.multi),
+    _position(ASPIRATE_POSITIONS, a.position, "aspirate", name),
+    round(10 * a.offset),
+    _position(ASPIRATE_RETRACT_POSITIONS, ar.position, "aspirate retract", name),
+    round(10 * ar.offset),
+    round(10 * ar.speed),
+    _position(DISPENSE_POSITIONS, d.position, "dispense", name),
+    round(10 * d.offset),
+    _position(DISPENSE_RETRACT_POSITIONS, dr.position, "dispense retract", name),
+    round(10 * dr.offset),
+    round(10 * dr.speed),
+    source,
+  )
 
 
-@dataclass
-class LiquidClassLibrary:
-  """Raw EVOware liquid classes; MCA classes are converted on lookup."""
+def subclass_to_mca(name: str, sc: LiquidSubClass, source: str = "") -> McaLiquidClass:
+  """The MCA liquid class of sub-class ``sc`` of class ``name``."""
+  return _typed_mca(name, sc, source)
 
-  classes: Dict[str, Tuple[ET.Element, str]]
+
+class LiquidClassLibrary(ModelLibrary):
+  """Liquid classes by name, converted for the MCA or the LiHa on lookup. Starts empty;
+  ``LiquidClassLibrary.defaults()`` holds Tecan's default classes."""
+
+  def __init__(self, classes: Tuple[LiquidClass, ...] = (), source: str = "") -> None:
+    super().__init__()
+    self.sources: Dict[str, str] = {}
+    for lc in classes:
+      self.add(lc, source)
 
   @classmethod
-  def load(cls, *files: Union[str, Path]) -> "LiquidClassLibrary":
-    classes: Dict[str, Tuple[ET.Element, str]] = {}
-    for f in files:
-      p = Path(f)
-      if not p.exists():
-        continue
-      for lc in _parse(p).iter("LiquidClass"):  # CustomLCs.XML also holds an <EVOware> header
-        classes[lc.get("name")] = (lc, p.name)  # later files (custom) override
-    return cls(classes)
+  def defaults(cls) -> "LiquidClassLibrary":
+    from pylabrobot.legacy.liquid_handling.backends.tecan.evo_liquid_class_defaults import (
+      DEFAULT_LIQUID_CLASSES,
+    )
 
-  @classmethod
-  def from_database(cls, database_dir: Union[str, Path]) -> "LiquidClassLibrary":
-    d = Path(database_dir)
-    return cls.load(d / "DefaultLCs.XML", d / "CustomLCs.XML")
+    return cls(DEFAULT_LIQUID_CLASSES, "defaults")
 
-  def names(self) -> List[str]:
-    return sorted(self.classes)
+  def add(self, liquid_class: LiquidClass, source: str = "") -> None:
+    """Add a class, replacing one of the same name."""
+    super().add(liquid_class)
+    self.sources[liquid_class.name] = source
 
-  def _subclass(self, name: str, volume: float, tip_type: str):
-    if name not in self.classes:
-      # a customized class as EVOware notes it ('>> Water Mix Gentle <<\t11'); parsing the XML
-      # attribute turns the tab into a space
-      name = name.replace("\t", " ")
-    if name not in self.classes:
-      raise KeyError(f"liquid class {name!r} not found")
-    lc, source = self.classes[name]
-    for sc in lc.iter("SubClass"):
-      if sc.get("tipType") != tip_type:
-        continue
-      low, high = float(sc.get("min", "nan")), float(sc.get("max", "nan"))
-      if low <= volume < high:
-        return lc, sc, source
-    raise ValueError(f"liquid class {name!r} has no {tip_type} sub-class for {volume} uL")
+  def mca(
+    self, name: Union[str, LiquidClass], volume: float, tip_type: str = "MCADiTi"
+  ) -> McaLiquidClass:
+    lc = self._class(name)
+    return subclass_to_mca(lc.name, _subclass(lc, volume, tip_type), self._source(lc))
 
-  def mca(self, name: str, volume: float, tip_type: str = "MCADiTi") -> McaLiquidClass:
-    _, sc, source = self._subclass(name, volume, tip_type)
-    return subclass_to_mca(name, sc, source)
-
-  def liha(self, name: str, volume: float, tip_type: str = "DiTi") -> "LihaLiquidClass":
+  def liha(
+    self, name: Union[str, LiquidClass], volume: float, tip_type: str = "DiTi"
+  ) -> "LihaLiquidClass":
     """The LiHa sub-class of ``name`` for ``volume`` uL with ``tip_type`` ("DiTi" for disposable
     tips), with the class-wide liquid detection settings."""
-    lc, sc, source = self._subclass(name, volume, tip_type)
-    return subclass_to_liha(name, lc.find("Global"), sc, source)
+    lc = self._class(name)
+    return subclass_to_liha(lc.name, lc.lld, _subclass(lc, volume, tip_type), self._source(lc))
+
+  def _class(self, name: Union[str, LiquidClass]) -> LiquidClass:
+    if isinstance(name, LiquidClass):
+      return name
+    try:
+      # a customized class as EVOware notes it: '>> Water Mix Gentle <<\t11'
+      return self.get(name)
+    except KeyError:
+      raise KeyError(f"liquid class {name!r} not found") from None
+
+  def _source(self, lc: LiquidClass) -> str:
+    return self.sources.get(lc.name, "") if self.classes.get(lc.name) is lc else ""
+
+
+def _subclass(lc: LiquidClass, volume: float, tip_type: str) -> LiquidSubClass:
+  for sc in lc.subclasses:
+    if sc.tip_type == tip_type and sc.min_volume <= volume < sc.max_volume:
+      return sc
+  raise ValueError(f"liquid class {lc.name!r} has no {tip_type} sub-class for {volume} uL")
 
 
 # --- LiHa -----------------------------------------------------------------------------------------
@@ -396,102 +387,88 @@ class LihaFirmwareValues:
     return -round(10 * self.lc.aspirate_retract_offset)
 
 
-def _liha_mode(sc, mode: str) -> LihaMode:
-  a, d, c = f"Aspirate/{mode}", f"Dispense/{mode}", f"Calibration/{mode}"
-  if int(_attr(sc, f"{a}/Excess", "unit")) != 0:
+def _typed_liha_mode(values: PipettingValues) -> LihaMode:
+  """Convert model pipetting values to LiHa units."""
+  if values.excess_unit != 0:
     raise NotImplementedError("excess volume in % is not supported")
   return LihaMode(
-    aspirate_speed=_attr(sc, a, "speed"),
-    aspirate_delay_ms=int(_attr(sc, a, "delay")),
-    lead_air_gap=_attr(sc, f"{a}/LAG", "volume"),
-    lead_speed=_attr(sc, f"{a}/LAG", "speed"),
-    trail_air_gap=_attr(sc, f"{a}/TAG", "volume"),
-    trail_speed=_attr(sc, f"{a}/TAG", "speed"),
-    system_trail_air_gap=_attr(sc, f"{a}/STAG", "volume"),
-    system_trail_speed=_attr(sc, f"{a}/STAG", "speed"),
-    excess=_attr(sc, f"{a}/Excess", "volume"),
-    conditioning=_attr(sc, f"{a}/Conditioning", "volume"),
-    dispense_speed=_attr(sc, d, "speed"),
-    breakoff_speed=_attr(sc, d, "breakoff"),
-    dispense_delay_ms=int(_attr(sc, d, "delay")),
-    dispense_tag=_attr(sc, d, "tag", bool),
-    calibration_factor=_attr(sc, c, "factor"),
-    calibration_offset=_attr(sc, c, "offset"),
+    values.aspirate_speed,
+    values.aspirate_delay,
+    values.lead.volume,
+    values.lead.speed,
+    values.trail.volume,
+    values.trail.speed,
+    values.system_trail.volume,
+    values.system_trail.speed,
+    values.excess,
+    values.conditioning,
+    values.dispense_speed,
+    values.breakoff_speed,
+    values.dispense_delay,
+    values.dispense_tag,
+    values.calibration.factor,
+    values.calibration.offset,
   )
 
 
-def subclass_to_liha(name: str, global_, sc, source: str = "") -> LihaLiquidClass:
-  """Convert a LiHa ``<SubClass>`` (with its class ``<Global>``); refuses unverified settings."""
+def _typed_liha(name: str, lld: GlobalLLD, sc: LiquidSubClass, source: str) -> LihaLiquidClass:
+  """Convert an immutable model subclass to a LiHa liquid class."""
 
-  def refuse(what: str):
-    raise NotImplementedError(
-      f"{name} ({sc.get('tipType')} {sc.get('min')}-{sc.get('max')}): {what}"
-    )
+  def refuse(what: str) -> None:
+    raise NotImplementedError(f"{name} ({sc.tip_type} {sc.min_volume}-{sc.max_volume}): {what}")
 
-  if global_ is None or global_.find("LLD") is None:
-    refuse("no Global/LLD settings")
-  if _attr(sc, "Dispense/Mix", "enabled", bool):
+  if sc.dispense_mix.enabled:
     refuse("Dispense/Mix in the liquid class is not verified for the LiHa")
-  aspirate_mix = None
-  if _attr(sc, "Aspirate/Mix", "enabled", bool):
-    # logged only at position 0, offset 0 (EVO_20260409_115221: the tips mix where they detected)
-    if int(_attr(sc, "Aspirate/Mix", "position")) != 0 or _attr(sc, "Aspirate/Mix", "offset") != 0:
+  mix = None
+  if sc.aspirate_mix.enabled:
+    if sc.aspirate_mix.position != 0 or sc.aspirate_mix.offset != 0:
       refuse(
         "Aspirate/Mix at another position or offset than where the tips detect is not verified"
       )
-    aspirate_mix = (_attr(sc, "Aspirate/Mix", "volume"), int(_attr(sc, "Aspirate/Mix", "cycles")))
-  if _attr(sc, "Aspirate/ExitSignal", "detect", bool):
+    mix = (sc.aspirate_mix.volume, sc.aspirate_mix.cycles)
+  if sc.exit_signal:
     refuse("exit signal detection is not verified for the LiHa")
-  if int(_attr(sc, "Dispense/TipTouching", "direction")) != 0:
+  if sc.tip_touch_direction != 0:
     refuse("tip touching is not verified for the LiHa")
-  if not _attr(sc, "Aspirate/LLD", "detect", bool):
+  if not sc.aspirate_lld.detect:
     refuse("aspiration without liquid level detection is not verified for the LiHa")
 
   def code(table, key, what):
-    # Unknown codes are kept as "unverified ..." and refused by the planner that needs them
-    # (liha.py), so a class used only for e.g. Mix is not refused for its unused dispense position.
     if key not in table:
-      code_ = key[1] if isinstance(key, tuple) else key
-      return f"unverified {what} position {code_}"
+      value = key[1] if isinstance(key, tuple) else key
+      return f"unverified {what} position {value}"
     return table[key]
 
-  dispense_lld = _attr(sc, "Dispense/LLD", "detect", bool)
-  lld = global_.find("LLD")
+  a, ar, d, dr = sc.aspirate_lld, sc.aspirate_retract, sc.dispense_lld, sc.dispense_retract
   return LihaLiquidClass(
-    name=name,
-    tip_type=sc.get("tipType"),
-    volume_range=(float(sc.get("min")), float(sc.get("max"))),
-    single=_liha_mode(sc, "Single"),
-    multi=_liha_mode(sc, "Multi"),
-    lld_mode=int(lld.get("mode")),
-    lld_sense=int(lld.get("conductivity")),
-    lld_speed=float(lld.get("speed")),
-    lld_double_dist=float(lld.get("doubleDist")),
-    aspirate_position=code(
-      LIHA_ASPIRATE_POSITIONS, int(_attr(sc, "Aspirate/LLD", "position")), "aspirate"
-    ),
-    aspirate_offset=_attr(sc, "Aspirate/LLD", "offset"),
-    aspirate_retract_position=code(
-      LIHA_ASPIRATE_RETRACT_POSITIONS,
-      int(_attr(sc, "Aspirate/Retract", "position")),
-      "aspirate retract",
-    ),
-    aspirate_retract_offset=_attr(sc, "Aspirate/Retract", "offset"),
-    aspirate_retract_speed=_attr(sc, "Aspirate/Retract", "speed"),
-    dispense_lld=dispense_lld,
-    dispense_position=code(
-      LIHA_DISPENSE_POSITIONS,
-      (dispense_lld, int(_attr(sc, "Dispense/LLD", "position"))),
-      "dispense",
-    ),
-    dispense_offset=_attr(sc, "Dispense/LLD", "offset"),
-    dispense_retract_position=code(
-      LIHA_DISPENSE_RETRACT_POSITIONS,
-      int(_attr(sc, "Dispense/Retract", "position")),
-      "dispense retract",
-    ),
-    dispense_retract_offset=_attr(sc, "Dispense/Retract", "offset"),
-    dispense_retract_speed=_attr(sc, "Dispense/Retract", "speed"),
-    source=source,
-    aspirate_mix=aspirate_mix,
+    name,
+    sc.tip_type,
+    (sc.min_volume, sc.max_volume),
+    _typed_liha_mode(sc.single),
+    _typed_liha_mode(sc.multi),
+    lld.mode,
+    lld.conductivity,
+    lld.speed,
+    lld.double_dist,
+    code(LIHA_ASPIRATE_POSITIONS, a.position, "aspirate"),
+    a.offset,
+    code(LIHA_ASPIRATE_RETRACT_POSITIONS, ar.position, "aspirate retract"),
+    ar.offset,
+    ar.speed,
+    d.detect,
+    code(LIHA_DISPENSE_POSITIONS, (d.detect, d.position), "dispense"),
+    d.offset,
+    code(LIHA_DISPENSE_RETRACT_POSITIONS, dr.position, "dispense retract"),
+    dr.offset,
+    dr.speed,
+    source,
+    mix,
   )
+
+
+def subclass_to_liha(
+  name: str, lld: GlobalLLD, sc: LiquidSubClass, source: str = ""
+) -> LihaLiquidClass:
+  """The LiHa liquid class of sub-class ``sc`` of class ``name`` with its class-wide liquid
+  detection settings ``lld``."""
+  return _typed_liha(name, lld, sc, source)

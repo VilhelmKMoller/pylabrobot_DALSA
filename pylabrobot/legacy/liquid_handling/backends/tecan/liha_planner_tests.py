@@ -19,12 +19,13 @@ import re
 import unittest
 import xml.etree.ElementTree as ET
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Optional, Tuple, cast
 
 from pylabrobot.legacy.liquid_handling.backends.tecan import evoware_config, liha
 from pylabrobot.legacy.liquid_handling.backends.tecan.evoware_liquid_classes import (
   LiquidClassLibrary,
 )
+from pylabrobot.legacy.liquid_handling.backends.tecan.liha_tests import DITI_WASTE
 from pylabrobot.legacy.liquid_handling.backends.tecan.liha import (
   LihaGeometry,
   LihaSite,
@@ -100,10 +101,11 @@ def run_setup(run) -> Tuple[LihaGeometry, LiquidClassLibrary]:
   evoware_config.parse_evoware_inf(inf, config)
   geo = LihaGeometry(config, run["z_range"])
   assert geo.machine.tip_offset == run["tip_offset"]
-  classes = {
-    name: (ET.fromstring(text), run["log"]) for name, text in run["liquid_classes"].items()
-  }
-  return geo, LiquidClassLibrary(classes)
+  classes = tuple(
+    evoware_config.liquid_class_from_xml(ET.fromstring(text))
+    for text in run["liquid_classes"].values()
+  )
+  return geo, LiquidClassLibrary(classes, run["log"])
 
 
 def reply_after(commands, code: str, after: str) -> List[int]:
@@ -171,7 +173,8 @@ class Replay:
 
   def site(self, note) -> LihaSite:
     carrier_id = self.run["layout"][str(note["grid"])]
-    carrier = self.geo.config.carriers_by_id[carrier_id].name
+    config = cast(evoware_config.EvowareConfig, self.geo.config)
+    carrier = config.carriers_by_id[carrier_id].name
     return LihaSite(note["grid"], note["site"] - 1, carrier, note["labware"])
 
   def step(self, index: int, step) -> None:
@@ -204,7 +207,7 @@ class Replay:
     if name.startswith(("Drop DiTis", "DiTi already mounted")):
       ast = next(c for c, _, _ in cmds if c.startswith("AST"))
       tips = mask_tips(int(ast[3:].split(",")[0]))
-      plan = plan_strings(liha.plan_drop_ditis(self.geo, tips))
+      plan = plan_strings(liha.plan_drop_ditis(self.geo, tips, DITI_WASTE))
       for t in tips:
         self.plunger[t - 1] = round(liha.DROP_AIR_GAP_UL * self.geo.machine.steps_per_ul)
       self.diti = None
@@ -257,7 +260,7 @@ class Replay:
         b = before[t - 1]
         assert b is not None
         self.plunger[t - 1] = liha.aspirated_steps(lc, self.geo, lcn["volume"], b, after_mix)
-      plate = self.geo.config.labware_def(first["labware"]).area <= PLATE_MAX_AREA
+      plate = self.geo._parts(site)[2].area <= PLATE_MAX_AREA
     elif name.startswith("Dispense"):
       first, lcn = notes[0], step["liquid_class"]
       tips = [t["tip"] for t in notes]
@@ -278,7 +281,7 @@ class Replay:
       steps = liha.dispense_steps(lc, self.geo, read, tips)
       for t in tips:
         self.plunger[t - 1] = read[t - 1] - steps[t - 1]
-      plate = self.geo.config.labware_def(first["labware"]).area <= PLATE_MAX_AREA
+      plate = self.geo._parts(site)[2].area <= PLATE_MAX_AREA
     elif name.startswith("Mix"):
       first, lcn = notes[0], step["liquid_class"]
       tips = [t["tip"] for t in notes]
@@ -310,7 +313,7 @@ class Replay:
         self.plunger[t - 1] = liha.mixed_steps(lc, self.geo, b)
       maz = next(c for c, _, _ in reversed(cmds) if c.startswith("MAZ"))
       self.mixed = (site, first["column"], first["row"], tips, _values(maz)[tips[0] - 1] or 0)
-      plate = self.geo.config.labware_def(first["labware"]).area <= PLATE_MAX_AREA
+      plate = self.geo._parts(site)[2].area <= PLATE_MAX_AREA
     else:
       self.results.append((index, name, "not planned", name))
       self._unknown_after(step)
@@ -406,7 +409,7 @@ class ReplayTests(unittest.TestCase):
     Z heights come from that day's worktable (not in the fixtures) and are not compared."""
     run = load("EVO_20260409_115221.json")
     geo, _ = run_setup(run)
-    lib = LiquidClassLibrary.from_database(HERE / "evoware")
+    lib = evoware_config.load_liquid_classes(HERE / "evoware")
     lc = lib.liha("Water free dispense", 100)
     src = LihaSite(3, 2, "MP 3Pos", "96 Well TecanExtractionPlate")
     dst = LihaSite(15, 2, "MP 3Pos", "96 Well TecanExtractionPlate")
@@ -470,7 +473,7 @@ class ReplayTests(unittest.TestCase):
     300 ml trough at grid 15 site 3, chute at grid 1."""
     config = evoware_config.load(HERE / "evoware")
     geo = LihaGeometry(config, 2100)
-    lib = LiquidClassLibrary.from_database(HERE / "evoware")
+    lib = evoware_config.load_liquid_classes(HERE / "evoware")
     rack = LihaSite(46, 0, "MCA96 Carrier 4 pos", "DiTi 1000ul LiHa")
     trough = LihaSite(15, 2, "MP 3Pos", "Trough 300ml MCA96")
     tips = list(range(1, 9))
@@ -499,7 +502,7 @@ class ReplayTests(unittest.TestCase):
     finish = plan_strings(asp.finish([1034] * 8))
     self.assertIn("MTR" + ",".join(["468"] * 8), finish)
     self.assertIn("MAZ" + ",".join(["1104"] * 8), finish)
-    drop = plan_strings(liha.plan_drop_ditis(geo, tips))
+    drop = plan_strings(liha.plan_drop_ditis(geo, tips, DITI_WASTE))
     self.assertIn("PAA126,2810,90," + ",".join(["1075"] * 8), drop)
     self.assertIn("AST255,0", drop)
 
@@ -512,7 +515,7 @@ class ReplayTests(unittest.TestCase):
     with self.assertRaisesRegex(NotImplementedError, "consecutive"):
       liha.plan_aspirate(
         geo,
-        LiquidClassLibrary.from_database(HERE / "evoware").liha("Water free dispense", 150),
+        evoware_config.load_liquid_classes(HERE / "evoware").liha("Water free dispense", 150),
         LihaSite(15, 2, "MP 3Pos", "Trough 300ml MCA96"),
         1,
         1,
@@ -523,7 +526,7 @@ class ReplayTests(unittest.TestCase):
       )
     with self.assertRaises(ValueError):
       liha.plan_get_ditis(geo, rack, 1, 1, [0])
-    lc = LiquidClassLibrary.from_database(HERE / "evoware").liha("Water free dispense", 150)
+    lc = evoware_config.load_liquid_classes(HERE / "evoware").liha("Water free dispense", 150)
     with self.assertRaisesRegex(ValueError, "nothing to dispense"):
       liha.dispense_steps(lc, geo, [60] * 8, [1])
     trough = LihaSite(15, 2, "MP 3Pos", "Trough 300ml MCA96")

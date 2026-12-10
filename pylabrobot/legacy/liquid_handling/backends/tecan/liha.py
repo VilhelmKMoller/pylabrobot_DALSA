@@ -1,12 +1,13 @@
 """Tecan EVO LiHa (liquid handling arm) command planning.
 
-Pure functions that turn EVOware configuration and parameters into LiHa (module
-C5) firmware command sequences, reproducing what EVOware sends for the same
-operation (run logs ``AuditTrail/log/EVO_*.LOG``, see ``test_data/liha_logs``).
-Nothing here talks to hardware; ``EVOBackend`` executes the commands.
+Pure functions that turn labware positions and parameters into LiHa (module C5) firmware
+command sequences, reproducing what EVOware sends for the same operation (run logs
+``AuditTrail/log/EVO_*.LOG``, see ``test_data/liha_logs``). Nothing here talks to hardware;
+``EVOBackend`` executes the commands.
 
-Positions follow from the instrument's EVOware configuration like the MCA's
-(``mca.py``), with LiHa arm offsets 0 and the tip offset of ``[LihaMachine]``:
+Positions are computed as EVOware computes them, from the PLR deck (``deck_geometry``) or from
+records looked up by EVOware name (a parsed Carrier.cfg, in tests and tools), with LiHa arm
+offsets 0 and the machine's tip offset:
   X = 250 * (grid - 1) + site_x + labware_x1 - carrier_x
   Y = site_y + labware_y1 - carrier_y          (tip 1; spacing (y2 - y1) / (rows - 1))
   Z = z_range + carrier_z + TipOffset - labware_z
@@ -19,19 +20,58 @@ steps), SEP/SPP (plunger end/stop speed, half steps per second), RTS (mounted
 DiTis, binary; 0 = none).
 """
 
+import math
 from dataclasses import dataclass, field
-from typing import Dict, List, Optional, Sequence, Tuple
+from typing import Callable, Dict, List, Optional, Protocol, Sequence, Tuple, Union, cast
 
-from pylabrobot.legacy.liquid_handling.backends.tecan.evoware_config import (
+from pylabrobot.legacy.liquid_handling.backends.tecan.deck_geometry import (
+  DeckGeometry,
+  resolve_deck_geometry,
+)
+from pylabrobot.legacy.liquid_handling.backends.tecan.mca import evoware_name
+from pylabrobot.legacy.liquid_handling.backends.tecan.labware_records import (
   EvowareCarrier,
-  EvowareConfig,
   EvowareLabware,
   EvowareSite,
+  GeometrySource,
 )
+from pylabrobot.resources import Coordinate, Resource
 
 Command = Tuple[str, List[Optional[int]]]
 
 GRID_PITCH = 250  # 1/10 mm per grid
+
+
+@dataclass(frozen=True)
+class DilutorSize:
+  """Limits of one XP dilutor syringe size (Freedom EVOware Help, Configuration, LiHa tab,
+  table "Max. dilutor speeds for the LiHa"). The largest volume one aspirate or dispense can move
+  is the syringe capacity (EVOware also caps it at the system capacity, typically 3500 uL)."""
+
+  capacity: float
+  """uL; also the largest volume of one stroke."""
+  max_speed: float
+  """uL/s, pipetting or washing."""
+  max_breakoff_speed: float
+  """uL/s, final dispense speed."""
+
+
+DILUTOR_SIZES: Dict[int, DilutorSize] = {
+  25: DilutorSize(25, 21, 11),
+  50: DilutorSize(50, 42, 23),
+  100: DilutorSize(100, 83, 45),
+  250: DilutorSize(250, 208, 113),
+  500: DilutorSize(500, 417, 225),
+  1000: DilutorSize(1000, 833, 450),
+  2500: DilutorSize(2500, 2083, 1125),
+  5000: DilutorSize(5000, 4167, 2250),
+}
+
+
+class MachineConfig(Protocol):
+  """Configuration sections used to construct LiHa machine settings."""
+
+  sections: Dict[str, Dict[str, str]]
 
 
 @dataclass(frozen=True)
@@ -49,8 +89,32 @@ class LihaMachine:
   def steps_per_ul(self) -> float:
     return self.diluter_steps / self.dilutor_volume
 
+  @property
+  def dilutor(self) -> DilutorSize:
+    try:
+      return DILUTOR_SIZES[self.dilutor_volume]
+    except KeyError:
+      raise ValueError(f"unsupported LiHa dilutor capacity: {self.dilutor_volume} uL") from None
+
+  def validate_volume(self, volume: float) -> None:
+    """Refuse a volume one stroke of this dilutor cannot move."""
+    capacity = self.dilutor.capacity
+    if not math.isfinite(volume) or not 0 < volume <= capacity:
+      raise ValueError(
+        f"volume {volume} uL outside the {capacity:g} uL dilutor range (0, {capacity:g}]"
+      )
+
+  def validate_speed(self, speed: float, breakoff: bool = False) -> None:
+    """Refuse a plunger speed above this dilutor's maximum."""
+    limit = self.dilutor.max_breakoff_speed if breakoff else self.dilutor.max_speed
+    if speed > limit:
+      what = "breakoff speed" if breakoff else "speed"
+      raise ValueError(
+        f"{what} {speed} uL/s above {limit:g} uL/s for a {self.dilutor_volume} uL dilutor"
+      )
+
   @classmethod
-  def from_config(cls, config: EvowareConfig) -> "LihaMachine":
+  def from_config(cls, config: MachineConfig) -> "LihaMachine":
     try:
       values = config.sections["LihaMachine"]
     except KeyError:
@@ -82,14 +146,10 @@ class LihaSite:
   labware: str
 
 
-# The instrument's wash station: carrier "DiTi Waste 3 Trough + Wash" at grid 1
-# (flushLiHa.esc: Wash(255,1,1,1,0,...) = waste grid 1 site 1, cleaner grid 1 site 0).
-WASH_WASTE = LihaSite(1, 1, "DiTi Waste 3 Trough + Wash", "Wash Station Waste")
-
-
-# The DiTi waste chute of the wash carrier: DropDITI(255,1,6,...) in every LiHa script on this
-# instrument = grid 1, site index 6 ("Washstation 2Grid DiTi Waste").
-DITI_WASTE = LihaSite(1, 6, "DiTi Waste 3 Trough + Wash", "Washstation 2Grid DiTi Waste")
+# EVOware names of the wash station waste and of the DiTi waste chute; the backend finds them on
+# the deck.
+WASH_WASTE_LABWARE = "Wash Station Waste"
+DITI_WASTE_LABWARE = "Washstation 2Grid DiTi Waste"
 
 # Where EVOware puts the tips to drop DiTis into the chute (every "Drop DiTis" step in the logs:
 # PAA126,2810,90,1075x8 then AST255,0). X follows the position formula; Y and Z do not: the chute
@@ -141,7 +201,8 @@ class DitiFetch:
 
 
 class LihaGeometry:
-  """LiHa positions from the EVOware configuration, as EVOware computes them.
+  """LiHa positions as EVOware computes them, from the PLR deck (``DeckGeometry``) or from
+  records looked up by EVOware name (a parsed Carrier.cfg).
 
   Verified against 490 logged LiHa steps (``test_data/liha_logs/geometry_cases.json``):
     X = 250 (grid - 1) + site_x + x1 - carrier_x + (column - 1) * column pitch
@@ -159,29 +220,53 @@ class LihaGeometry:
 
   def __init__(
     self,
-    config: EvowareConfig,
+    config: Union[DeckGeometry, GeometrySource],
     z_range: int,
-    offsets: Optional[Dict[LihaSite, Tuple[int, int]]] = None,
-    z_offsets: Optional[Dict[LihaSite, int]] = None,
+    machine: Optional[LihaMachine] = None,
+    correction: Optional[Callable[[Resource], Coordinate]] = None,
   ):
-    """``z_range``: the LiHa Z range (``RPZ5``; 2100 on this instrument).
-    ``offsets``: operator-measured (dX, dY) corrections in 1/10 mm per worktable site, added to every
-    tip position on that site (e.g. +10 X on the DiTi box at grid 46, 2026-11-23).
-    ``z_offsets``: operator-measured Z corrections in 1/10 mm per site, added to every Z on that
-    site (negative = lower; -10 = 1 mm lower)."""
+    """``z_range``: the LiHa Z range (``RPZ5``, e.g. 2100).
+    ``machine``: machine settings; required unless the source also provides configuration sections
+    (a parsed evoware.inf).
+    ``correction``: per-labware calibration (mm, PLR axes: +y to the rear, +z up) added to every
+    position on that labware; used with a ``DeckGeometry``.
+    """
     self.config = config
-    self.machine = LihaMachine.from_config(config)
+    if machine is None:
+      machine = LihaMachine.from_config(cast(MachineConfig, config))
+    self.machine = machine
     self.z_range = z_range
-    self.offsets = dict(offsets or {})
-    self.z_offsets = dict(z_offsets or {})
+    self.correction = correction
 
-  def _parts(self, where: LihaSite) -> Tuple[EvowareCarrier, EvowareSite, EvowareLabware]:
+  def _parts(
+    self, where: LihaSite, heights: bool = True
+  ) -> Tuple[EvowareCarrier, EvowareSite, EvowareLabware]:
     if where.labware in UNSUPPORTED_LABWARE:
       raise NotImplementedError(f"{where.labware}: {UNSUPPORTED_LABWARE[where.labware]}")
+    if isinstance(self.config, DeckGeometry):
+      labware = self.config.labware_at(where.grid, where.site)
+      _, _, carrier, lw = resolve_deck_geometry(labware, heights)
+      return carrier, carrier.sites[where.site], lw
     carrier = self.config.carrier(where.carrier)
     if not 0 <= where.site < len(carrier.sites):
       raise ValueError(f"{where.carrier} has no site index {where.site}")
     return carrier, carrier.sites[where.site], self.config.labware_def(where.labware)
+
+  def _correction(self, where: LihaSite) -> Tuple[int, int, int]:
+    """The labware's calibration at ``where`` in firmware units (X, Y towards the front, Z)."""
+    if self.correction is None or not isinstance(self.config, DeckGeometry):
+      return 0, 0, 0
+    c = self.correction(self.config.labware_at(where.grid, where.site))
+    return round(10 * c.x), round(-10 * c.y), round(10 * c.z)
+
+  def tip_length(self, diti: str) -> int:
+    """Length (1/10 mm) of the DiTis of the DiTi labware named ``diti`` (EVOware name)."""
+    if isinstance(self.config, DeckGeometry):
+      for r in self.config.deck.get_all_resources():
+        if evoware_name(r) == diti:
+          return resolve_deck_geometry(r)[3].tip_length
+      raise ValueError(f"no {diti!r} DiTi rack on the deck")
+    return self.config.labware_def(diti).tip_length
 
   @staticmethod
   def columns(lw: EvowareLabware) -> int:
@@ -232,7 +317,7 @@ class LihaGeometry:
     spacing = self.y_spacing(where, row_stride)
     x = GRID_PITCH * (where.grid - 1) + site.x + lw.x1 - carrier.x + (column - 1) * col_pitch
     y = site.y + lw.y1 - carrier.y + (row - 1) * row_pitch - (tip - 1) * spacing
-    dx, dy = self.offsets.get(where, (0, 0))
+    dx, dy, _ = self._correction(where)
     return Position(_round(x) + dx, _round(y) + dy, spacing)
 
   def xy(self, where: LihaSite) -> Position:
@@ -245,9 +330,9 @@ class LihaGeometry:
     carrier, _, lw = self._parts(where)
     if which not in HEIGHTS:
       raise ValueError(f"unknown labware height {which!r}")
-    offset = self.machine.tip_offset if diti is None else self.config.labware_def(diti).tip_length
+    offset = self.machine.tip_offset if diti is None else self.tip_length(diti)
     height: int = getattr(lw, which)
-    return self.z_range + carrier.z - height + offset + self.z_offsets.get(where, 0)
+    return self.z_range + carrier.z - height + offset + self._correction(where)[2]
 
   def diti_fetch(self, rack: LihaSite, column: int = 1, row: int = 1, tip: int = 1) -> DitiFetch:
     """Fetching DiTis from ``rack`` (no DiTis mounted): AGT starts at the rack's z_start and searches
@@ -261,10 +346,10 @@ class LihaGeometry:
       lw.z_max - lw.z_start,
     )
 
-  def diti_waste(self) -> Position:
-    """Tip position for dropping DiTis into the chute (see DITI_WASTE_Y / DITI_WASTE_Z)."""
-    carrier, site, lw = self._parts(DITI_WASTE)
-    x = GRID_PITCH * (DITI_WASTE.grid - 1) + site.x + lw.x1 - carrier.x
+  def diti_waste(self, chute: LihaSite) -> Position:
+    """Tip position for dropping DiTis into the ``chute`` (see DITI_WASTE_Y / DITI_WASTE_Z)."""
+    carrier, site, lw = self._parts(chute, heights=False)  # EVOware's Y and Z are fixed
+    x = GRID_PITCH * (chute.grid - 1) + site.x + lw.x1 - carrier.x
     return Position(_round(x), DITI_WASTE_Y, DEFAULT_Y_SPACING)
 
 
@@ -289,7 +374,7 @@ def plunger_speed(machine: LihaMachine, ul_per_s: float) -> int:
 
 def plan_wash(
   geo: LihaGeometry,
-  waste: LihaSite = WASH_WASTE,
+  waste: LihaSite,
   waste_volume_ml: float = 12.0,
   waste_delay_ms: int = 50,
   air_gap_ul: float = 10,
@@ -519,18 +604,19 @@ def plan_set_ditis_back(
 def plan_drop_ditis(
   geo: LihaGeometry,
   tips: Sequence[int],
+  chute: LihaSite,
   air_gap_ul: float = DROP_AIR_GAP_UL,
   air_gap_speed: float = DROP_AIR_GAP_SPEED,
 ) -> Plan:
-  """EVOware "Drop DiTis" into the chute (DropDITI(mask,1,6,10,70,0)): tips to the chute, plungers
-  emptied at wash speed, AST, then an air gap into the bare adapters.
+  """EVOware "Drop DiTis" into the ``chute`` (DropDITI(mask,1,6,10,70,0)): tips to the chute,
+  plungers emptied at wash speed, AST, then an air gap into the bare adapters.
 
   ``air_gap_ul`` / ``air_gap_speed``: DropDITI's air gap (10 uL at 70 uL/s in every script here).
   EVOware usually sends exactly that (SEP420, PPR30), but in a loop of identical steps it sometimes
   used 30 uL/s (SEP180) instead; the rule is unknown (EVO_20260409_115221, drops 35 vs 39)."""
   m, n = geo.machine, geo.machine.tip_count
   tips = _check_tips(tips, n)
-  pos = geo.diti_waste()
+  pos = geo.diti_waste(chute)
   wash = plunger_speed(m, m.wash_max_speed)
   plan = Plan()
   _move(plan, geo, pos, _each(n, tips, DITI_WASTE_Z, geo.z_range), ssm_first=True)
@@ -567,6 +653,12 @@ def _lc_values(lc, geo: LihaGeometry):
     LihaFirmwareValues,
   )
 
+  for mode in (lc.single, lc.multi):
+    if mode is None:
+      continue
+    geo.machine.validate_speed(mode.aspirate_speed)
+    geo.machine.validate_speed(mode.dispense_speed)
+    geo.machine.validate_speed(mode.breakoff_speed, breakoff=True)
   return LihaFirmwareValues(lc, geo.machine.steps_per_ul)
 
 
@@ -615,6 +707,7 @@ def plan_aspirate(
   and returns to this Z instead of the Z range after the detection (logged, 9 of 9 Mix steps of
   EVO_20260409_111830).
   """
+  geo.machine.validate_volume(volume)
   n = geo.machine.tip_count
   tips = _check_tips(tips, n)
   if len(plunger) != n:
@@ -645,6 +738,12 @@ def plan_aspirate(
     calibrated = mode.calibrated(volume)
     steps = fw.aspirate_steps(volume)
   lead = [lead_air_steps(fw, mode, plunger[c]) for c in range(n)]
+  if lc.aspirate_mix is not None:
+    geo.machine.validate_volume(lc.aspirate_mix[0])
+  for tip in tips:
+    start = plunger[tip - 1] + (0 if after_mix_z is not None else lead[tip - 1])
+    if start < 0 or start + steps + fw.steps(mode.trail_air_gap) > geo.machine.diluter_steps:
+      raise ValueError(f"tip {tip} aspiration exceeds dilutor stroke")
   depth = tracking(calibrated, lw.area)
 
   plan = Plan()
@@ -816,6 +915,8 @@ def plan_dispense(
   ``multi_volume``: a portion of a multi-pipetting aspirate (``plan_aspirate(multi=True)``): that
   many uL per tip, uncalibrated, free dispense only, the rest stays in the tip (logged: 50 uL ->
   MTR-150, otherwise as the single free dispense)."""
+  if multi_volume is not None:
+    geo.machine.validate_volume(multi_volume)
   n = geo.machine.tip_count
   tips = _check_tips(tips, n)
   if len(plunger) != n:
@@ -850,6 +951,8 @@ def plan_dispense(
     steps: List[int] = [portion if c + 1 in tips else 0 for c in range(n)]
   else:
     steps = dispense_steps(lc, geo, plunger, tips)
+  for t in tips:
+    geo.machine.validate_volume(steps[t - 1] / geo.machine.steps_per_ul)
   speed, breakoff = fw.speed(m.dispense_speed), fw.speed(m.breakoff_speed)
   plan = Plan()
   if not lc.dispense_lld:
@@ -965,6 +1068,7 @@ def plan_mix(
   values agree, except the dispense SSZ for a surface at 1020 (EVOware 185, ours 181; at 1021 both
   are 181): EVOware's well-shape model, not reproduced (2 %).
   """
+  geo.machine.validate_volume(volume)
   n = geo.machine.tip_count
   tips = _check_tips(tips, n)
   if len(plunger) != n:
@@ -990,6 +1094,10 @@ def plan_mix(
       raise NotImplementedError(f"{lc.name}: a {what} ({value} mm) is not verified for Mix")
   fw = _lc_values(lc, geo)
   mode = lc.single
+  for tip in tips:
+    start = plunger[tip - 1] + lead_air_steps(fw, mode, plunger[tip - 1])
+    if start < 0 or start + fw.steps(volume) > geo.machine.diluter_steps:
+      raise ValueError(f"tip {tip} mix exceeds dilutor stroke")
   pos = geo.tips(site, column, row, tips[0])
   z_max = geo.z(site, "z_max", diti)
   at_level = lc.aspirate_position == "liquid_level"

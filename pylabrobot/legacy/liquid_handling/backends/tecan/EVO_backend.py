@@ -7,6 +7,7 @@ from dataclasses import dataclass, field
 from typing import (
   Dict,
   List,
+  Mapping,
   Optional,
   Sequence,
   Tuple,
@@ -19,13 +20,23 @@ from pylabrobot.io.usb import USB
 from pylabrobot.legacy.liquid_handling.backends.backend import (
   LiquidHandlerBackend,
 )
+from pylabrobot.legacy.liquid_handling.backends.tecan import liha, mca
+from pylabrobot.legacy.liquid_handling.backends.tecan.deck_geometry import (
+  LABWARE_TYPES,
+  DeckGeometry,
+  LabwareCorrection,
+)
 from pylabrobot.legacy.liquid_handling.backends.tecan.errors import (
   TecanLihaError,
   TecanTipsNotFetchedError,
   TecanError,
   error_code_to_exception,
 )
-from pylabrobot.legacy.liquid_handling.backends.tecan import liha, mca
+from pylabrobot.legacy.liquid_handling.backends.tecan.evo_liquid_classes import LiquidClass
+from pylabrobot.legacy.liquid_handling.backends.tecan.evoware_liquid_classes import (
+  LiquidClassLibrary,
+)
+from pylabrobot.legacy.liquid_handling.backends.tecan.labware_records import ArmOffsets
 from pylabrobot.legacy.liquid_handling.backends.tecan.liha_firmware import LihaFirmware
 from pylabrobot.legacy.liquid_handling.backends.tecan.liha_firmware_commands import (
   COMMANDS as LIHA_COMMANDS,
@@ -228,6 +239,14 @@ class EVOBackend(TecanLiquidHandler):
     packet_read_timeout: int = 12,
     read_timeout: int = 120,
     write_timeout: int = 60,
+    liha_dilutor_volume: Optional[int] = None,
+    liha_tip_offset: int = -500,
+    liha_diluter_steps: int = 3000,
+    liha_wash_max_speed: int = 900,
+    mca_offsets: Tuple[int, int, int] = (498, 305, 2105),
+    labware_corrections: Optional[
+      Mapping[str, Union[LabwareCorrection, Sequence[LabwareCorrection]]]
+    ] = None,
   ):
     """Create a new EVO interface.
 
@@ -235,6 +254,15 @@ class EVOBackend(TecanLiquidHandler):
       packet_read_timeout: timeout in seconds for reading a single packet.
       read_timeout: timeout in seconds for reading a full response.
       write_timeout: timeout in seconds for writing a command.
+      mca_offsets: MCA96 arm offsets in firmware units (EVOware's XOfs, YOfs and ZTransform),
+        added to the worktable positions of the labware.
+      labware_corrections: this instrument's calibration of specific labware, by resource name
+        or model (a name entry wins over a model entry): one ``LabwareCorrection`` or one per arm.
+      liha_dilutor_volume: installed LiHa syringe capacity in uL; defaults to 1000 with a warning.
+      liha_tip_offset: LiHa Z offset of the bare DiTi adapters in firmware units (EVOware's
+        TipOffset); check it against the instrument's settings.
+      liha_diluter_steps: LiHa dilutor full steps per stroke.
+      liha_wash_max_speed: LiHa dilutor speed in uL/s for washing and emptying.
     """
 
     super().__init__(
@@ -243,8 +271,24 @@ class EVOBackend(TecanLiquidHandler):
       write_timeout=write_timeout,
     )
 
+    if liha_dilutor_volume is not None and liha_dilutor_volume not in liha.DILUTOR_SIZES:
+      raise ValueError(f"unsupported LiHa dilutor capacity: {liha_dilutor_volume}")
+    self.liha_dilutor_volume = 1000 if liha_dilutor_volume is None else liha_dilutor_volume
+    self._warn_liha_dilutor = liha_dilutor_volume is None
+    self.liha_tip_offset = liha_tip_offset
+    self.liha_diluter_steps = liha_diluter_steps
+    self.liha_wash_max_speed = liha_wash_max_speed
+    self._liha_dilutor_warning_emitted = False
     self._num_channels: Optional[int] = None
     self.diti_count = diti_count
+    self.mca_offsets = ArmOffsets(*mca_offsets)
+    self.labware_corrections = {
+      key: (value,) if isinstance(value, LabwareCorrection) else tuple(value)
+      for key, value in (labware_corrections or {}).items()
+    }
+    self.liquid_classes = LiquidClassLibrary.defaults()
+    """EVOware liquid classes by name, Tecan's defaults built in; add your own with
+    ``liquid_classes.add(LiquidClass(...))``. ``liquid_class=`` takes a name or a class."""
     # channels [num_channels - diti_count, num_channels) configured for disposable tips
 
     self._liha_connected: Optional[bool] = None
@@ -260,10 +304,6 @@ class EVOBackend(TecanLiquidHandler):
     # planners' SFX values and is sent before each plan, so all LiHa X moves use it. None = as
     # EVOware (the planners' values).
     self.liha_x_move: Optional[Tuple[int, int]] = None
-    # Operator-measured LiHa (dX, dY) corrections in 1/10 mm per worktable site (liha.LihaGeometry).
-    self.liha_site_offsets: Dict["liha.LihaSite", Tuple[int, int]] = {}
-    # Operator-measured LiHa Z corrections in 1/10 mm per site (negative = lower).
-    self.liha_site_z_offsets: Dict["liha.LihaSite", int] = {}
 
     self._z_traversal_height = 210  # mm, the default value for SHZ command
     self._z_roma_traversal_height = (
@@ -367,7 +407,11 @@ class EVOBackend(TecanLiquidHandler):
     await self.send_command("O1", "ALO", [2, 0])
 
   def serialize(self) -> dict:
-    return {**super().serialize(), **self.io.serialize()}
+    return {
+      **super().serialize(),
+      **self.io.serialize(),
+      "liha_dilutor_volume": self.liha_dilutor_volume if not self._warn_liha_dilutor else None,
+    }
 
   # REE axis codes (letter - 64) that leave an arm initialized: no error, or the last liquid / clot /
   # tip error, which stays in the register while the arm itself is fine (LIHA_RAISE_Z_AFTER; RoMa 9
@@ -418,6 +462,11 @@ class EVOBackend(TecanLiquidHandler):
     if skip_initialization and force_initialization:
       raise ValueError("skip_initialization and force_initialization exclude each other")
 
+    if self._warn_liha_dilutor and not self._liha_dilutor_warning_emitted:
+      logging.getLogger(__name__).warning(
+        "LiHa dilutor capacity defaults to 1000 uL; verify the syringe and set liha_dilutor_volume"
+      )
+      self._liha_dilutor_warning_emitted = True
     await super().setup()
     self.initialization_skipped = False
 
@@ -640,11 +689,8 @@ class EVOBackend(TecanLiquidHandler):
       self._liha_contents_state = contents
     return contents
 
-  def _liha_lc(self, name: Optional[str], volume: float):
-    library = getattr(self, "liquid_classes", None)
-    if library is None:
-      raise RuntimeError("LiHa liquid classes need the EVOware configuration: call load_evoware_config()")
-    return library.liha(name or LIHA_DEFAULT_CLASS, volume)
+  def _liha_lc(self, name, volume: float):
+    return self.liquid_classes.liha(name or LIHA_DEFAULT_CLASS, volume)
 
   def _liha_channels(self, use_channels: List[int]) -> List[int]:
     if not self.liha_connected:
@@ -660,25 +706,31 @@ class EVOBackend(TecanLiquidHandler):
     return [c + 1 for c in use_channels]
 
   def _liha_site(self, resource: Resource) -> "liha.LihaSite":
-    """The EVOware worktable position of ``resource`` (or of the labware it belongs to).
-
-    A labware that carries its own LiHa correction (``liha_offset`` = (dX, dY, dZ) in 1/10 mm, e.g.
-    ``DiTi_1000ul_LiHa_box``) has it registered for this site, so every LiHa position on it uses it.
-    """
-    geometry = self.mca_geometry  # PLR resource -> EVOware placement (not MCA-specific)
+    """The EVOware worktable position of ``resource`` (or of the labware it belongs to)."""
+    geometry = self.deck_geometry
     lw = geometry.labware_resource(resource)
-    placement = geometry.placement(lw)
+    placement = geometry.placement(lw, heights=False)
     holder = lw.parent
     assert holder is not None and holder.parent is not None
-    site = liha.LihaSite(
-      placement.grid, placement.site_number - 1, mca.evoware_name(holder.parent), mca.evoware_name(lw)
+    return liha.LihaSite(
+      placement.grid,
+      placement.site_number - 1,
+      mca.evoware_name(holder.parent),
+      mca.evoware_name(lw),
     )
-    correction = getattr(lw, "liha_offset", None)
-    if correction is not None:
-      dx, dy, dz = correction
-      self.liha_site_offsets[site] = (dx, dy)
-      self.liha_site_z_offsets[site] = dz
-    return site
+
+  def _liha_deck_site(self, labware: str, argument: str) -> "liha.LihaSite":
+    """The site of the one labware named ``labware`` (EVOware name) on the deck."""
+    found = [
+      r
+      for r in self.deck.get_all_resources()
+      if isinstance(r, LABWARE_TYPES) and mca.evoware_name(r) == labware
+    ]
+    if len(found) != 1:
+      raise ValueError(
+        f"expected one {labware!r} on the deck, found {len(found)}; pass {argument}= explicitly"
+      )
+    return self._liha_site(found[0])
 
   def _liha_target(
     self, ops: Sequence, use_channels: List[int], trough_column: int = 1, row_stride: bool = False
@@ -697,7 +749,7 @@ class EVOBackend(TecanLiquidHandler):
     tips = self._liha_channels(use_channels)
     if len(ops) != len(use_channels):
       raise ValueError("one operation per channel")
-    geometry = self.mca_geometry  # PLR resource -> EVOware placement (not MCA-specific)
+    geometry = self.deck_geometry
     labware = {geometry.labware_resource(op.resource) for op in ops}
     if len(labware) != 1:
       raise NotImplementedError("LiHa operations on more than one labware at a time")
@@ -912,10 +964,9 @@ class EVOBackend(TecanLiquidHandler):
   async def drop_tips(self, ops: List[Drop], use_channels: List[int], slow_x: bool = True):
     """EVOware "Drop DiTis" into the DiTi waste chute, or "Set DiTis Back" into a DiTi rack.
 
-    Into a ``Trash``: it must be the chute on the deck, a ``Washstation_2Grid_DiTi_Waste`` on a
-    ``DiTi_Waste_3_Trough_Wash`` carrier at grid 1, PLR site 0 (``liha.DITI_WASTE``). EVOware's
-    position for it is fixed, so offsets (e.g. those ``discard_tips`` spreads over the trash) are
-    ignored.
+    Into a ``Trash``: it must be a DiTi waste chute (``Washstation_2Grid_DiTi_Waste``) on a carrier
+    on the deck. EVOware's position over it is fixed, so offsets (e.g. those ``discard_tips``
+    spreads over the trash) are ignored.
 
     Into tip spots (e.g. ``LiquidHandler.return_tips``): ``liha.plan_set_ditis_back``, consecutive
     rows of one column of a rack of the mounted DiTi type, channel order = row order. The channels
@@ -937,14 +988,17 @@ class EVOBackend(TecanLiquidHandler):
         )
       plan = liha.plan_set_ditis_back(self._liha_geometry(), site, column, row, tips, slow_x)
     elif all(isinstance(op.resource, Trash) for op in ops):
-      for trash in {op.resource for op in ops}:
-        site = self._liha_site(trash)
-        if site != liha.DITI_WASTE:
-          raise ValueError(f"{trash.name} is at {site}, not the LiHa DiTi waste {liha.DITI_WASTE}")
+      chutes = {op.resource for op in ops}
+      if len(chutes) != 1:
+        raise NotImplementedError("LiHa DiTis go into one chute at a time")
+      chute = chutes.pop()
+      if mca.evoware_name(chute) != liha.DITI_WASTE_LABWARE:
+        raise ValueError(f"{chute.name} is not a LiHa DiTi waste chute ({liha.DITI_WASTE_LABWARE})")
+      site = self._liha_site(chute)
       tips = self._liha_channels(use_channels)
       if len(ops) != len(use_channels):
         raise ValueError("one operation per channel")
-      plan = liha.plan_drop_ditis(self._liha_geometry(), tips)
+      plan = liha.plan_drop_ditis(self._liha_geometry(), tips, site)
     else:
       raise NotImplementedError(
         "LiHa DiTis go either into the DiTi waste (a Trash) or back into a DiTi rack (tip spots)"
@@ -966,7 +1020,7 @@ class EVOBackend(TecanLiquidHandler):
     self,
     ops: List[SingleChannelAspiration],
     use_channels: List[int],
-    liquid_class: Optional[str] = None,
+    liquid_class: Optional[Union[str, LiquidClass]] = None,
     trough_column: int = 1,
     multi: bool = False,
   ):
@@ -999,6 +1053,7 @@ class EVOBackend(TecanLiquidHandler):
     lc = self._liha_with_mix(self._liha_lc(liquid_class, volume), ops)
     self._liha_require_conductive(use_channels, "aspirate")
     geo = self._liha_geometry()
+    geo.machine.validate_volume(volume)
     diti = self._liha_diti(ops)
     await self._liha_require_tips(use_channels, mounted=True)
     plunger = await self._liha_report("RPP", 0)
@@ -1015,7 +1070,9 @@ class EVOBackend(TecanLiquidHandler):
     await self._liha_execute(plan.finish(detected), use_channels)
     for channel in use_channels:
       # multi: (still to dispense, class, aspirated volume); the excess is not counted
-      contents[channel] = (volume, lc.name, volume) if multi else (volume, lc.name)
+      # the dispense looks the class up again: by name, or the class object passed here
+      held = liquid_class if isinstance(liquid_class, LiquidClass) else lc.name
+      contents[channel] = (volume, held, volume) if multi else (volume, held)
 
   async def dispense(
     self, ops: List[SingleChannelDispense], use_channels: List[int], trough_column: int = 1
@@ -1039,7 +1096,7 @@ class EVOBackend(TecanLiquidHandler):
       raise RuntimeError(f"LiHa channels {use_channels} do not hold one known aspiration: {held}")
     aspiration = cast(tuple, held.pop())
     multi = len(aspiration) == 3
-    left, name = float(aspiration[0]), str(aspiration[1])
+    left, name = float(aspiration[0]), aspiration[1]
     if multi:
       if volume > left + 1e-6:
         raise ValueError(f"LiHa channels {use_channels} have {left} uL left to dispense")
@@ -1053,6 +1110,7 @@ class EVOBackend(TecanLiquidHandler):
     if lc.dispense_lld:
       self._liha_require_conductive(use_channels, f"dispense ({lc.name}, wet contact)")
     geo = self._liha_geometry()
+    geo.machine.validate_volume(volume)
     diti = self._liha_diti(ops)
     await self._liha_require_tips(use_channels, mounted=True)
     plunger = await self._liha_report("RPP", 0)
@@ -1075,7 +1133,7 @@ class EVOBackend(TecanLiquidHandler):
     volume: float,
     cycles: int,
     use_channels: List[int],
-    liquid_class: str,
+    liquid_class: Union[str, LiquidClass],
     trough_column: int = 1,
   ):
     """EVOware "Mix", single mode: ``cycles`` times aspirate and dispense ``volume`` uL in each of
@@ -1126,7 +1184,7 @@ class EVOBackend(TecanLiquidHandler):
     self,
     containers: Sequence[Resource],
     use_channels: List[int],
-    liquid_class: Optional[str] = None,
+    liquid_class: Optional[Union[str, LiquidClass]] = None,
     trough_column: int = 1,
   ) -> Dict[int, int]:
     """Detect the liquid surface in ``containers`` (one per channel, as for ``liha_mix``) and
@@ -1176,19 +1234,33 @@ class EVOBackend(TecanLiquidHandler):
   # Command sequences come from ``liha.py`` (reproducing EVOware run logs). The
   # XY move is preceded by ``x_coordinator().clear_path("liha", x)``.
 
+  def labware_correction(self, labware: Resource, arm: str) -> Coordinate:
+    """This instrument's correction (mm, PLR axes) for ``arm`` ("liha" or "mca") on ``labware``,
+    from ``labware_corrections``: the entry for its name, else for its model."""
+    for key in (labware.name, getattr(labware, "model", None)):
+      for c in self.labware_corrections.get(key or "", ()):
+        if c.arm in (None, arm):
+          return Coordinate(c.dx, c.dy, c.dz)
+      if key in self.labware_corrections:
+        break  # a name entry without a correction for this arm still wins over the model
+    return Coordinate.zero()
+
   def _liha_geometry(self) -> "liha.LihaGeometry":
-    config = getattr(self, "evoware_config", None)
-    if config is None:
-      raise RuntimeError("LiHa geometry needs the EVOware configuration: call load_evoware_config()")
+    """LiHa positions from the PLR deck, with the machine values given to the backend."""
     if getattr(self, "_z_range", None) is None:
       raise RuntimeError("LiHa Z range unknown, forgot to call `setup`?")
-    deck = getattr(self, "_deck", None)
-    if deck is not None:  # labware carrying its own LiHa correction (e.g. DiTi_1000ul_LiHa_box)
-      for resource in deck.get_all_resources():
-        if getattr(resource, "liha_offset", None) is not None:
-          self._liha_site(resource)
+    machine = liha.LihaMachine(
+      self.num_channels,
+      self.liha_tip_offset,
+      self.liha_dilutor_volume,
+      self.liha_diluter_steps,
+      self.liha_wash_max_speed,
+    )
     return liha.LihaGeometry(
-      config, self._z_range, self.liha_site_offsets, self.liha_site_z_offsets
+      self.deck_geometry,
+      self._z_range,
+      machine,
+      correction=lambda labware: self.labware_correction(labware, "liha"),
     )
 
   async def _liha_send(self, command: str, params=None):
@@ -1232,7 +1304,8 @@ class EVOBackend(TecanLiquidHandler):
       return 0
     on = [c for c in range(self.num_channels) if mounted >> c & 1]
     channels = list(range(on[0], on[-1] + 1))
-    plan = liha.plan_drop_ditis(self._liha_geometry(), [c + 1 for c in channels])
+    chute = self._liha_deck_site(liha.DITI_WASTE_LABWARE, "chute")
+    plan = liha.plan_drop_ditis(self._liha_geometry(), [c + 1 for c in channels], chute)
     for channel in channels:
       self._liha_contents()[channel] = UNKNOWN  # until the DiTis are known to be gone
     replies = await self._liha_execute(plan, channels)
@@ -1254,7 +1327,7 @@ class EVOBackend(TecanLiquidHandler):
 
   async def liha_wash_tips(
     self,
-    waste: "liha.LihaSite" = liha.WASH_WASTE,
+    waste: Optional[Resource] = None,
     waste_volume_ml: float = 12.0,
     waste_delay_ms: int = 50,
     air_gap_ul: float = 10,
@@ -1265,6 +1338,8 @@ class EVOBackend(TecanLiquidHandler):
     as EVOware's "Wash Tips" (``flushLiHa.esc``): ``waste_volume_ml`` per tip in
     full dilutor strokes, then a system trailing air gap of ``air_gap_ul``.
 
+    ``waste``: the wash station waste; by default the one ``Wash_Station_Waste`` on the deck.
+
     Refused while disposable tips are mounted (RTS not 0): the system liquid would
     go into the tips. Defaults are those of ``flushLiHa.esc`` on this instrument.
     """
@@ -1272,8 +1347,19 @@ class EVOBackend(TecanLiquidHandler):
       raise RuntimeError("no LiHa on this instrument")
     self._liha_mixed = None
     channels = list(range(self.num_channels)) if use_channels is None else use_channels
+    site = (
+      self._liha_deck_site(liha.WASH_WASTE_LABWARE, "waste")
+      if waste is None
+      else self._liha_site(waste)
+    )
     plan = liha.plan_wash(
-      self._liha_geometry(), waste, waste_volume_ml, waste_delay_ms, air_gap_ul, air_gap_speed, channels
+      self._liha_geometry(),
+      site,
+      waste_volume_ml,
+      waste_delay_ms,
+      air_gap_ul,
+      air_gap_speed,
+      channels,
     )
     mounted = await self.liha_mounted_tips()
     if mounted:
@@ -1288,31 +1374,29 @@ class EVOBackend(TecanLiquidHandler):
   # The backend tracks the plunger; on any error its state becomes unknown and
   # the next liquid operation is refused until tips are picked up again.
 
-  def load_evoware_config(self, database_dir):
-    """Load the instrument's EVOware ``database`` folder: Carrier.cfg and
-    evoware.inf (MCA positions, computed exactly as EVOware does) and the liquid
-    classes DefaultLCs.XML / CustomLCs.XML."""
-    from pylabrobot.legacy.liquid_handling.backends.tecan import evoware_config
-    from pylabrobot.legacy.liquid_handling.backends.tecan.evoware_liquid_classes import (
-      LiquidClassLibrary,
-    )
+  def _mca_correction(self, labware: Resource) -> Coordinate:
+    return self.labware_correction(labware, "mca")
 
-    self.evoware_config = evoware_config.load(database_dir)
-    self._mca_geometry_obj = mca.McaGeometry(self.evoware_config)
-    self.liquid_classes = LiquidClassLibrary.from_database(database_dir)
+  @property
+  def deck_geometry(self) -> DeckGeometry:
+    """EVOware positions of the labware on the deck, computed from the PLR resources."""
+    geo: Optional[DeckGeometry] = getattr(self, "_deck_geometry_obj", None)
+    if geo is None or geo.deck is not self.deck:
+      geo = DeckGeometry(self.deck, {"MCA": self.mca_offsets})
+      self._deck_geometry_obj = geo
+    return geo
 
   @property
   def mca_geometry(self) -> "mca.McaGeometry":
-    geo = getattr(self, "_mca_geometry_obj", None)
-    if geo is None:
-      raise RuntimeError("MCA geometry needs the EVOware configuration: call load_evoware_config()")
+    """MCA positions of the labware on the deck."""
+    geo: Optional[mca.McaGeometry] = getattr(self, "_mca_geometry_obj", None)
+    if geo is None or geo.config is not self.deck_geometry:
+      geo = mca.McaGeometry(self.deck_geometry, correction=self._mca_correction)
+      self._mca_geometry_obj = geo
     return geo
 
-  def _mca_liquid_class(self, tip_model: str, volume: float, name: Optional[str]):
-    library = getattr(self, "liquid_classes", None)
-    if library is None:
-      raise RuntimeError("MCA liquid classes need the EVOware configuration: call load_evoware_config()")
-    return library.mca(name or mca.DEFAULT_CLASS[mca.tip_rack_name(tip_model)], volume)
+  def _mca_liquid_class(self, tip_model: str, volume: float, name):
+    return self.liquid_classes.mca(name or mca.DEFAULT_CLASS[mca.tip_rack_name(tip_model)], volume)
 
   def _mca_plunger(self) -> "mca.PlungerState":
     if getattr(self, "_mca_plunger_state", None) is None:
@@ -1401,7 +1485,7 @@ class EVOBackend(TecanLiquidHandler):
   async def aspirate96(
     self,
     aspiration: Union[MultiHeadAspirationPlate, MultiHeadAspirationContainer],
-    liquid_class: Optional[str] = None,
+    liquid_class: Optional[Union[str, LiquidClass]] = None,
     multi_dispense: bool = False,
   ):
     """Aspirate with all 96 channels using an EVOware liquid class.
@@ -1464,7 +1548,7 @@ class EVOBackend(TecanLiquidHandler):
     flow_rate: Optional[float] = None,
     offset: Coordinate = Coordinate.zero(),
     liquid_height: Optional[float] = None,
-    liquid_class: Optional[str] = None,
+    liquid_class: Optional[Union[str, LiquidClass]] = None,
   ):
     """EVOware MCAMix: air gap, immerse, ``repetitions`` cycles of ``volume`` uL
     without leaving the liquid, then raise to travel height.

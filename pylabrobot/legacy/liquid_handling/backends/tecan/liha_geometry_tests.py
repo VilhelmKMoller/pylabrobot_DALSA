@@ -6,7 +6,10 @@ from pathlib import Path
 from typing import Dict, List, Tuple
 
 from pylabrobot.legacy.liquid_handling.backends.tecan import evoware_config, liha
+from pylabrobot.legacy.liquid_handling.backends.tecan.deck_geometry import DeckGeometry
 from pylabrobot.legacy.liquid_handling.backends.tecan.liha import LihaGeometry, LihaSite
+from pylabrobot.legacy.liquid_handling.backends.tecan.liha_tests import DITI_WASTE, WASH_WASTE
+from pylabrobot.legacy.liquid_handling.backends.tecan.mca_tests import _TipDiameter
 
 HERE = Path(__file__).parent / "test_data"
 LIHA_MACHINE = "[LihaMachine]\nTipCount=8\nTipOffset={}\nDilutorVolume=1000\nDiluterSteps=3000\nWashMaxSpeed=600\n"
@@ -119,8 +122,8 @@ class GoldenEvowareTests(unittest.TestCase):
 
   def test_chute_drop_matches_every_logged_drop(self):
     drops = json.loads((HERE / "liha_logs/diti_waste_drops.json").read_text())["drops"]
-    geo = deck_geometry()
-    pos = geo.diti_waste()
+    geo = cfg_geometry()
+    pos = geo.diti_waste(DITI_WASTE)
     for drop in drops:
       x, y, ys, *z = [int(v) for v in drop["paa"][3:].split(",")]
       mask = int(drop["ast"][3:].split(",")[0])
@@ -134,17 +137,29 @@ class GoldenEvowareTests(unittest.TestCase):
     self.assertEqual(sum(d["count"] for d in drops if "expected_mismatch" not in d), 121)
 
 
-def deck_geometry() -> LihaGeometry:
+def cfg_geometry() -> LihaGeometry:
+  """Positions from the instrument's Carrier.cfg and evoware.inf."""
   config = evoware_config.load(HERE / "evoware")
   return LihaGeometry(config, 2100)
 
 
-class Deck20261124Tests(unittest.TestCase):
-  """The deck for the visual validation: REFINES worktable, plain "DiTi 1000ul LiHa" at grid 46,
-  site 1 (EVOware site index 0) of the MCA96 Carrier 4 pos, DiTi waste chute at grid 1."""
+def plr_geometry() -> LihaGeometry:
+  """Positions from the PLR test deck built with the instrument's labware."""
+  from pylabrobot.legacy.liquid_handling.backends.tecan.EVO_liha_backend_tests import (
+    validation_deck,
+  )
+
+  deck = validation_deck()[0]
+  return LihaGeometry(DeckGeometry(deck, {}), 2100, cfg_geometry().machine)
+
+
+class Deck20261124Tests(_TipDiameter):
+  """The test deck, built from PLR resources: plain "DiTi 1000ul LiHa" at grid 46, site 1
+  (EVOware site index 0) of the MCA96 Carrier 4 pos, DiTi waste chute at grid 1."""
 
   def setUp(self):
-    self.geo = deck_geometry()
+    super().setUp()
+    self.geo = plr_geometry()
     self.rack = LihaSite(46, 0, "MCA96 Carrier 4 pos", "DiTi 1000ul LiHa")
 
   def test_tip_box_positions(self):
@@ -169,12 +184,12 @@ class Deck20261124Tests(unittest.TestCase):
     self.assertEqual(pos.y_spacing, 96)
     self.assertEqual(pos.x, 250 * 14 + 55 + 128 - 120)
     self.assertEqual(self.geo.tips(trough, column=12).x - pos.x, 1035)
-    self.assertEqual(self.geo.diti_waste(), liha.Position(126, 2810, 90))
+    self.assertEqual(self.geo.diti_waste(DITI_WASTE), liha.Position(126, 2810, 90))
     self.assertEqual(self.geo.z(trough, "z_start", "DiTi 1000ul LiHa"), 2100 + 625 - 1791 + 326)
 
   def test_wash_waste_unchanged(self):
-    self.assertEqual(self.geo.xy(liha.WASH_WASTE), liha.Position(-18, 748, 90))
-    self.assertEqual(self.geo.z(liha.WASH_WASTE, "z_travel"), 690)
+    self.assertEqual(self.geo.xy(WASH_WASTE), liha.Position(-18, 748, 90))
+    self.assertEqual(self.geo.z(WASH_WASTE, "z_travel"), 690)
 
   def test_invalid_wells_and_tips(self):
     with self.assertRaises(ValueError):
@@ -187,6 +202,41 @@ class Deck20261124Tests(unittest.TestCase):
       self.geo.z(self.rack, "z_bottom")
     with self.assertRaises(ValueError):
       self.geo.diti_fetch(LihaSite(15, 2, "MP 3Pos", "Trough 300ml MCA96"))
+
+
+class Deck20261124CfgTests(Deck20261124Tests):
+  """The same positions from the instrument's Carrier.cfg."""
+
+  def setUp(self):
+    super().setUp()
+    self.geo = cfg_geometry()
+
+
+class PlrDeckEqualsCarrierCfgTests(_TipDiameter):
+  """Every LiHa position on the PLR test deck equals the one from the instrument's Carrier.cfg."""
+
+  def test_positions_and_heights(self):
+    plr, cfg = plr_geometry(), cfg_geometry()
+    sites = [
+      LihaSite(46, 0, "MCA96 Carrier 4 pos", "DiTi 1000ul LiHa"),
+      LihaSite(15, 2, "MP 3Pos", "Trough 300ml MCA96"),
+      LihaSite(21, 2, "MP 3Pos", "96 Well DeepWell"),
+      WASH_WASTE,
+    ]
+    for site in sites:
+      with self.subTest(site=site):
+        columns = LihaGeometry.columns(cfg._parts(site)[2])
+        for column in (1, columns):
+          self.assertEqual(plr.tips(site, column=column), cfg.tips(site, column=column))
+        for which in liha.HEIGHTS:
+          if cfg._parts(site)[2].z_travel is None and which == "z_travel":
+            continue
+          self.assertEqual(plr.z(site, which), cfg.z(site, which))
+          self.assertEqual(
+            plr.z(site, which, "DiTi 1000ul LiHa"), cfg.z(site, which, "DiTi 1000ul LiHa")
+          )
+    self.assertEqual(plr.diti_fetch(sites[0], 12), cfg.diti_fetch(sites[0], 12))
+    self.assertEqual(plr.diti_waste(DITI_WASTE), cfg.diti_waste(DITI_WASTE))
 
 
 if __name__ == "__main__":

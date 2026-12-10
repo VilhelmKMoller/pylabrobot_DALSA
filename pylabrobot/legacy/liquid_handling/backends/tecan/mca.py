@@ -12,30 +12,31 @@ start ramp, speed, stop ramp), SPA p.27 (axis parameters, selector 2 = fast
 speed). ``T40RDP4`` (pipeline to sub-device 40) is not documented in that manual;
 EVOware sends it before every plunger move and it answers ``-(PPA position + 1000)``.
 
-Positions come from the instrument's own EVOware configuration (Carrier.cfg and
-evoware.inf, see ``evoware_config``), exactly as EVOware computes them:
+Positions are computed as EVOware computes them:
   X = 250 * (grid - 1) + site_x + labware_x1 - carrier_x + XOfs
   Y = site_y + labware_y1 - carrier_y + YOfs
   Z = ZTransform + carrier_z + tip_length - labware_z
-PLR resources are matched to EVOware definitions by name (``EVOWARE_NAMES`` or a
-resource attribute ``evoware_name``); the grid is the carrier's rail.
+with the carrier, site and labware values taken from the PLR resources on the deck
+(``deck_geometry``) and the arm offsets XOfs, YOfs, ZTransform from the backend
+(``EVOBackend(mca_offsets=...)``). A parsed Carrier.cfg can stand in for the deck (tests);
+its definitions are then matched by name (``EVOWARE_NAMES`` or a resource attribute
+``evoware_name``).
 """
 
-from dataclasses import dataclass, field
 import math
-from typing import Dict, List, Optional, Sequence, Tuple
+from dataclasses import dataclass, field
+from typing import Callable, Dict, List, Optional, Sequence, Tuple, Union
 
+from pylabrobot.legacy.liquid_handling.backends.tecan.deck_geometry import DeckGeometry
 from pylabrobot.legacy.liquid_handling.backends.tecan.evoware_liquid_classes import (
   McaLiquidClass,
   Slp,
   aspirate_slp,
   dispense_slp,
 )
-from pylabrobot.legacy.liquid_handling.backends.tecan.evoware_config import (
-  EvowareCarrier,
-  EvowareConfig,
-  EvowareLabware,
-  EvowareSite,
+from pylabrobot.legacy.liquid_handling.backends.tecan.labware_records import (
+  GeometrySource,
+  Placement,
 )
 from pylabrobot.resources import Coordinate, Resource, TipRack
 
@@ -83,31 +84,36 @@ def tip_rack_name(tip_model: str) -> str:
   return EVOWARE_NAMES.get(base, base.replace("_", " "))
 
 
-@dataclass(frozen=True)
-class Placement:
-  grid: int
-  site_number: int  # EVOware numbering (1 = rear)
-  carrier: EvowareCarrier
-  site: EvowareSite
-  labware: EvowareLabware
-
-
 @dataclass
 class McaGeometry:
-  config: EvowareConfig
+  """EVOware positions for the MCA, from the PLR deck (``DeckGeometry``) or from records looked
+  up by EVOware name (a parsed Carrier.cfg)."""
+
+  config: Union[DeckGeometry, GeometrySource]
   arm: str = "MCA"
+  correction: Optional[Callable[[Resource], Coordinate]] = None
+  """Per-labware calibration (mm, PLR axes) added to every position on that labware."""
+
+  def _correction(self, resource: Resource) -> Coordinate:
+    if self.correction is None:
+      return Coordinate.zero()
+    return self.correction(self.labware_resource(resource))
 
   def labware_resource(self, resource: Resource) -> Resource:
     """The resource itself if EVOware defines it, else the nearest parent that is
     (a well of a trough resolves to the trough)."""
+    if isinstance(self.config, DeckGeometry):
+      return self.config.labware_resource(resource)
     r: Optional[Resource] = resource
-    while r is not None and evoware_name(r) not in self.config.labware:
+    while r is not None and not self.config.has_labware(evoware_name(r)):
       r = r.parent
     if r is None:
       raise ValueError(f"{resource.name} has no EVOware labware definition")
     return r
 
   def placement(self, resource: Resource) -> Placement:
+    if isinstance(self.config, DeckGeometry):
+      return self.config.placement(resource)
     labware = self.labware_resource(resource)
     holder = labware.parent
     carrier = holder.parent if holder is not None else None
@@ -136,24 +142,28 @@ class McaGeometry:
 
   @property
   def offsets(self):
-    return self.config.arms[self.arm]
+    return self.config.arm_offsets(self.arm)
 
   def xy(self, resource: Resource, offset: Coordinate = Coordinate.zero()) -> Tuple[int, int]:
     p = self.placement(resource)
     o = self.offsets
     x = 250 * (p.grid - 1) + p.site.x + p.labware.x1 - p.carrier.x + o.x
     y = p.site.y + p.labware.y1 - p.carrier.y + o.y
-    return round(x + 10 * offset.x), round(y - 10 * offset.y)
+    c = self._correction(resource)
+    return round(x + 10 * (offset.x + c.x)), round(y - 10 * (offset.y + c.y))
 
   def z(self, resource: Resource, which: str, tip_length: int = 0) -> int:
     """Firmware Z for labware height ``which`` (z_travel/z_start/z_dispense/z_max)."""
     p = self.placement(resource)
-    return self.offsets.z + p.carrier.z + tip_length - getattr(p.labware, which)
+    z = self.offsets.z + p.carrier.z + tip_length - getattr(p.labware, which)
+    return int(z + round(10 * self._correction(resource).z))
 
   def g_open(self, resource: Resource) -> int:
     return G_OPEN.get(evoware_name(self.labware_resource(resource)), 900)
 
   def tip_length(self, tip_model: str) -> int:
+    if isinstance(self.config, DeckGeometry):
+      return self.config.tip_length(tip_model)
     return self.config.labware_def(tip_rack_name(tip_model)).tip_length
 
 

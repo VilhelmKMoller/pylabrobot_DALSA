@@ -1,40 +1,52 @@
 """EVOBackend LiHa operations against a simulated controller (offline).
 
 The wash, and the LiquidHandler operations pick_up_tips / aspirate / dispense / drop_tips on the
-deck of the 2026-11-24 visual validation: plain "DiTi 1000ul LiHa" at grid 46 site 1, "Trough 300ml
-MCA96" at grid 15 site 3, a 96 Well DeepWell at grid 21 site 3, the DiTi waste chute at grid 1.
+test deck, built from PLR resources with the instrument's labware (``test_data/lab_labware``):
+plain "DiTi 1000ul LiHa" at grid 46 site 1, "Trough 300ml MCA96" at grid 15 site 3, a 96 Well
+DeepWell at grid 21 site 3, the wash station waste and the DiTi waste chute at grid 1. No EVOware
+file is read by the backend; the liquid classes are Tecan's defaults plus the instrument's mix
+class.
 """
 
 import json
+import subprocess
+import sys
 import unittest
 from unittest.mock import patch
 
 from pylabrobot.legacy.liquid_handling import LiquidHandler
-from pylabrobot.legacy.liquid_handling.backends.tecan import liha
+from pylabrobot.legacy.liquid_handling.backends.tecan import evoware_config, liha
+from pylabrobot.legacy.liquid_handling.backends.tecan.deck_geometry import LabwareCorrection
 from pylabrobot.legacy.liquid_handling.backends.tecan.EVO_backend import EVOBackend
 from pylabrobot.legacy.liquid_handling.backends.tecan.errors import (
   TecanLihaNoLiquidError,
   TecanLihaTipNotFetchedError,
   error_code_to_exception,
 )
-from pylabrobot.legacy.liquid_handling.backends.tecan.evoware_liquid_classes import (
-  LiquidClassLibrary,
-)
 from pylabrobot.legacy.liquid_handling.backends.tecan.liha_firmware import LihaFirmwareError
-from pylabrobot.legacy.liquid_handling.backends.tecan.liha_tests import DATA
+from pylabrobot.legacy.liquid_handling.backends.tecan.liha_tests import (
+  DATA,
+  DITI_WASTE,
+  WASH_WASTE,
+)
 from pylabrobot.legacy.liquid_handling.backends.tecan.mca_tests import _TipDiameter
 from pylabrobot.legacy.liquid_handling.errors import ChannelizedError
 from pylabrobot.legacy.liquid_handling.standard import Drop, SingleChannelDispense
 from pylabrobot.legacy.tip_tracker import TipTracker
-from pylabrobot.resources import Coordinate, DeepWell_96_Well, EVO200Deck, Trash
+from pylabrobot.legacy.liquid_handling.backends.tecan.test_data.lab_labware import (
+  Trough_300ml_MCA96,
+  Wash_Station_Waste,
+  Washstation_2Grid_DiTi_Waste,
+  _96_Well_DeepWell,
+)
+from pylabrobot.resources import Coordinate, EVO200Deck, Trash
 from pylabrobot.resources.errors import HasTipError, NoTipError
 from pylabrobot.resources.tecan.plate_carriers import MP_3Pos
-from pylabrobot.resources.tecan.plates import Trough_300ml_MCA96
 from pylabrobot.resources.tecan.tip_carriers import MCA96_Carrier_4_pos
-from pylabrobot.resources.coordinate import Coordinate
 from pylabrobot.resources.tecan.tip_racks import DiTi_1000ul_LiHa, DiTi_1000ul_LiHa_box
-from pylabrobot.resources.tecan.wash import DiTi_Waste_3_Trough_Wash, Washstation_2Grid_DiTi_Waste
+from pylabrobot.resources.tecan.wash import DiTi_Waste_3_Trough_Wash
 
+BOX_CORRECTION = {"1000ul-diti-liha-box": LabwareCorrection(dx=3.0, dz=-8.3, arm="liha")}
 SURFACE = 1034  # liquid surface Z the fake reports after MDT/MET (as logged in the trough)
 
 
@@ -122,7 +134,7 @@ class FakeController:
     return {"module": module, "data": data}
 
 
-class _Backend(unittest.IsolatedAsyncioTestCase):
+class _Backend(_TipDiameter, unittest.IsolatedAsyncioTestCase):
   def setUp(self):
     super().setUp()
     import asyncio as _asyncio
@@ -135,8 +147,13 @@ class _Backend(unittest.IsolatedAsyncioTestCase):
     p = patch("pylabrobot.legacy.liquid_handling.backends.tecan.EVO_backend.asyncio.sleep", no_wait)
     p.start()
     self.addCleanup(p.stop)
-    self.backend = EVOBackend(diti_count=8)
-    self.backend.load_evoware_config(DATA / "evoware")
+    self.backend = EVOBackend(
+      diti_count=8, liha_dilutor_volume=1000, labware_corrections=BOX_CORRECTION
+    )
+    self.backend.liquid_classes.add(
+      evoware_config.load_liquid_classes(DATA / "evoware").get(MIX_CLASS)
+    )
+    self.backend.set_deck(validation_deck()[0])
     self.backend._liha_connected = True
     self.backend._num_channels = 8
     self.backend._z_range = 2100
@@ -164,10 +181,29 @@ class LihaWashBackendTests(_Backend):
       await self.backend.liha_wash_tips()
     self.assertEqual(self.c5(), ["RTS"])
 
-  async def test_needs_config(self):
-    self.backend.evoware_config = None  # type: ignore[assignment]
-    with self.assertRaisesRegex(RuntimeError, "load_evoware_config"):
+  async def test_wash_waste_is_found_on_the_deck(self):
+    deck = EVO200Deck()  # PLR's default wash station at grid 1
+    self.backend.set_deck(deck)
+    await self.backend.liha_wash_tips()
+    self.assertTrue(any(c.startswith("PAA") for c in self.c5()))
+    deck.get_resource("wash_station").unassign()
+    self.fake.sent.clear()
+    with self.assertRaisesRegex(ValueError, "Wash Station Waste"):
       await self.backend.liha_wash_tips()
+    self.assertEqual(self.c5(), [])
+
+  async def test_no_evoware_file_is_read(self):
+    with patch.object(evoware_config, "load", side_effect=AssertionError("Carrier.cfg read")):
+      await self.backend.liha_wash_tips()
+
+  def test_backend_imports_no_evoware_parser(self):
+    code = (
+      "import sys\n"
+      "import pylabrobot.legacy.liquid_handling.backends.tecan.EVO_backend\n"
+      "bad = [m for m in sys.modules if m.endswith('evoware_config') or m == 'xml.etree.ElementTree']\n"
+      "assert not bad, bad\n"
+    )
+    subprocess.run([sys.executable, "-c", code], check=True)
 
 
 def validation_deck():
@@ -183,13 +219,14 @@ def validation_deck():
   mp15[0] = trough  # EVOware site 3
   mp21 = MP_3Pos("mp_grid21")
   deck.assign_child_resource(mp21, rails=21)
-  plate = DeepWell_96_Well("deepwell_grid21")
+  plate = _96_Well_DeepWell("deepwell_grid21")
   mp21[0] = plate  # EVOware site 3
   # carrier 322 replaces PLR's default wash station at grid 1
   deck.get_resource("wash_station").unassign()
   wash = DiTi_Waste_3_Trough_Wash("wash_carrier_grid1")
   deck.assign_child_resource(wash, rails=1)
   wash[0] = Washstation_2Grid_DiTi_Waste("trash")  # EVOware site 7: the DiTi chute
+  wash[5] = Wash_Station_Waste("wash_waste")  # EVOware site 2
   return deck, rack, trough, plate
 
 
@@ -232,8 +269,9 @@ class DeckModelTests(_TipDiameter, unittest.TestCase):
   def test_deck_resolves_to_the_evoware_sites(self):
     deck, rack, trough, plate = validation_deck()
     backend = EVOBackend(diti_count=8)
-    backend.load_evoware_config(DATA / "evoware")
-    self.assertEqual(backend._liha_site(deck.get_trash_area()), liha.DITI_WASTE)
+    backend.set_deck(deck)
+    self.assertEqual(backend._liha_site(deck.get_trash_area()), DITI_WASTE)
+    self.assertEqual(backend._liha_site(deck.get_resource("wash_waste")), WASH_WASTE)
     self.assertEqual(backend._liha_site(rack), RACK)
     self.assertEqual(backend._liha_site(trough), TROUGH)
     self.assertEqual(backend._liha_site(plate), PLATE)
@@ -246,10 +284,9 @@ PLATE = liha.LihaSite(21, 2, "MP 3Pos", "96 Well DeepWell")
 DITI = "DiTi 1000ul LiHa"
 
 
-class LihaOperationTests(_TipDiameter, _Backend):
+class LihaOperationTests(_Backend):
   def setUp(self):
-    _Backend.setUp(self)
-    _TipDiameter.setUp(self)  # does not chain to super()
+    super().setUp()
     self.deck, self.rack, self.trough, self.plate = validation_deck()
     self.lh = LiquidHandler(backend=self.backend, deck=self.deck)
     # LiquidHandler state without the hardware setup() of the backend
@@ -259,7 +296,7 @@ class LihaOperationTests(_TipDiameter, _Backend):
     self.backend.set_deck(self.deck)
     self.lh._setup_finished = True
     self.geo = self.backend._liha_geometry()
-    self.lib = LiquidClassLibrary.from_database(DATA / "evoware")
+    self.lib = evoware_config.load_liquid_classes(DATA / "evoware")
 
   def moves(self):
     """C5 commands without the reports (RPX/RPZ/RPP from the backend and the X coordinator, RTS)."""
@@ -303,7 +340,7 @@ class LihaOperationTests(_TipDiameter, _Backend):
     await self.lh.discard_tips()
     self.assertFalse(any(t.has_tip for t in self.lh.head.values()))
     self.assertEqual(self.fake.mounted, 0)
-    expected = liha.plan_strings(liha.plan_drop_ditis(self.geo, tips))
+    expected = liha.plan_strings(liha.plan_drop_ditis(self.geo, tips, DITI_WASTE))
     self.assertIn("PAA126,2810,90," + ",".join(["1075"] * 8), expected)
     self.assertEqual(self.moves(), self.without_rts(expected))
 
@@ -551,8 +588,7 @@ class LihaOperationTests(_TipDiameter, _Backend):
     carrier = "MCA96 Carrier 4 pos"
     marie_site = liha.LihaSite(46, 1, carrier, "Marie DiTi 1000ul LiHa Fluen")
     pos = self.geo.diti_fetch(marie_site, 4).position
-    plain = self.geo.diti_fetch(liha.LihaSite(46, 1, carrier, DITI), 4).position
-    self.assertEqual(pos.x, plain.x + 33)
+    self.assertEqual(pos.x, 11615 + 33)  # a plain "DiTi 1000ul LiHa" here: column 4 at X 11615
     self.assertEqual(self.c5("PAA"), [f"PAA{pos.x},{pos.y},90," + ",".join(["1075"] * 8)])
     self.assertEqual(self.fake.mounted, 0)
     # a box declaring another DiTi type is refused before anything moves
@@ -621,15 +657,15 @@ class LihaOperationTests(_TipDiameter, _Backend):
     self.assertEqual(self.c5(), [])
     self.assertEqual(self.fake.mounted, 255)
 
-  async def test_site_offset_moves_only_that_site(self):
-    self.backend.liha_site_offsets[RACK] = (10, 0)
+  async def test_correction_moves_only_that_labware(self):
+    self.backend.labware_corrections["liha_tips"] = (LabwareCorrection(dx=1.0, arm="liha"),)
     await self.lh.pick_up_tips(self.rack["A1:H1"])
     self.assertIn("PAA11357,-348,90," + ",".join(["2100"] * 8), self.c5("PAA"))
     await self.lh.aspirate([self.trough.get_item(0)] * 8, vols=[150] * 8, spread="custom")
     self.assertTrue(any(c.startswith("PAA3563,2022,96,") for c in self.c5("PAA")))
 
-  async def test_site_z_offset_lowers_the_pickup(self):
-    self.backend.liha_site_z_offsets[RACK] = -10
+  async def test_z_correction_lowers_the_pickup(self):
+    self.backend.labware_corrections["liha_tips"] = (LabwareCorrection(dz=-1.0, arm="liha"),)
     await self.lh.pick_up_tips(self.rack["A1:H1"])
     self.assertEqual(self.c5("AGT"), ["AGT255,773,210,0"])
 
@@ -670,7 +706,7 @@ class LihaOperationTests(_TipDiameter, _Backend):
     self.assertEqual(self.fake.plunger, [60] * 8)
 
   async def test_liha_box_carries_its_correction(self):
-    """The operator's 1000ul-diti-liha-box applies its measured correction wherever it is used."""
+    """A labware correction for the box's model applies wherever the box is used."""
     carrier = self.rack.parent.parent
     self.rack.unassign()
     box = DiTi_1000ul_LiHa_box("liha_box")
