@@ -166,12 +166,16 @@ DITI_EJECT_Z = DITI_WASTE_Z
 MIN_Y_SPACING, MAX_Y_SPACING = 90, 380  # PAA/PSY Ys range, LiHa manual p. 56-57
 DEFAULT_Y_SPACING = 90
 
-UNSUPPORTED_LABWARE = {
-  "Trough 100ml": (
-    "EVOware spreads the tips over this trough with Y spacing 180 around its centre and adds 10 mm"
-    " to every Z (logs 2025-10-01, 2026-04-09); the rule behind that is not known"
-  ),
-}
+# Labware the LiHa refuses, with the reason (EVOware name -> reason). None at present.
+#
+# "Trough 100ml" (carrier 322 "DiTi Waste 3 Trough + Wash", sites 4-6) was here until 2026-12-13.
+# EVOware spread the 8 tips over it with Y spacing 180 around its centre and added 10 mm to every
+# Z (logs 2025-10-01, 2026-04-09). The operator ruled both out (2026-12-12): the tips do not spread
+# (all 8 at the minimum spacing, tips 4 and 5 centred on the middle of the reservoir) and the
+# heights are the labware's own, without the 10 mm. Both follow from the ordinary rules here: the
+# labware has 8 rows 90 apart (Carrier.cfg 1/8/8, y1 96, y2 726), so the Y spacing is 90 and tip n
+# goes over row n, which puts tips 4 and 5 on the middle; Z is the usual height formula.
+UNSUPPORTED_LABWARE: Dict[str, str] = {}
 
 HEIGHTS = ("z_travel", "z_start", "z_dispense", "z_max")
 

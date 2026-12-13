@@ -56,11 +56,36 @@ def case_geometry(case) -> Tuple[LihaGeometry, LihaSite]:
   return LihaGeometry(config, case["z_range"] or 2100), site
 
 
+# "Trough 100ml": EVOware spread the tips (Y spacing 180 around the reservoir's centre) and added
+# 10 mm to every Z. The operator's rule (2026-12-12) keeps the centre and drops both: minimum
+# spacing (90), tips 4 and 5 on the middle, the labware's own heights. ``as_operator_rule`` turns a
+# logged step into that rule, so the logs still pin X, the centre and the heights.
+TROUGH_100ML = "Trough 100ml"
+TROUGH_100ML_Z_ADDED = 100  # 1/10 mm
+
+
+def as_operator_rule(case) -> dict:
+  """A logged Trough 100ml step as the operator's rule gives it (other cases unchanged)."""
+  if case["labware"] != TROUGH_100ML:
+    return case
+  case = dict(case)
+  x, y, ys, *z = case["paa"]
+  n = case["n_tips"]
+  centre2 = 2 * y + (n - 1) * ys  # twice the centre Y of the tips used (exact)
+  y_new = (centre2 - (n - 1) * liha.MIN_Y_SPACING) // 2
+  case["paa"] = [x, y_new, liha.MIN_Y_SPACING] + [v - TROUGH_100ML_Z_ADDED for v in z]
+  for code in ("stl", "sml"):
+    if code in case:
+      case[code] = [None if v is None else v - TROUGH_100ML_Z_ADDED for v in case[code]]
+  return case
+
+
 def check_case(case) -> List[Tuple[str, object, object]]:
   """(check, computed, logged) for every check that applies to this case."""
   geo, site = case_geometry(case)
   if case["labware"] in liha.UNSUPPORTED_LABWARE:
     return []
+  case = as_operator_rule(case)
   out: List[Tuple[str, object, object]] = []
   pos = geo.tips(site, case["column"], case["first_row"], case["first_tip"])
   x, y, ys = case["paa"][:3]
@@ -113,12 +138,36 @@ class GoldenEvowareTests(unittest.TestCase):
     for check in ("x", "y", "ys", "agt"):
       self.assertGreater(agree[check] / counts[check], 0.97, check)
 
-  def test_unsupported_trough_raises(self):
+  def test_trough_100ml_follows_the_operator_rule(self):
+    """No spreading: 8 tips at spacing 90, tips 4 and 5 on the reservoir's middle (where EVOware
+    centred its spread tips); heights 10 mm below EVOware's logged ones."""
     cases = json.loads((HERE / "liha_logs/geometry_cases.json").read_text())["cases"]
-    trough = next(c for c in cases if c["labware"] == "Trough 100ml")
-    geo, site = case_geometry(trough)
-    with self.assertRaisesRegex(NotImplementedError, "spreads the tips"):
-      geo.tips(site)
+    logged = [c for c in cases if c["labware"] == TROUGH_100ML and c["paa"][2] == 180]
+    self.assertGreaterEqual(len(logged), 5)
+    for case in logged:
+      with self.subTest(case["log"]):
+        geo, site = case_geometry(case)
+        pos = geo.tips(site, case["column"], case["first_row"], case["first_tip"])
+        x, y, ys = case["paa"][:3]
+        self.assertEqual((pos.x, pos.y_spacing), (x, 90))
+        # the middle between tips 4 and 5 is the centre of EVOware's spread
+        self.assertEqual(pos.y + 3.5 * 90, y + 3.5 * ys)
+        if case["diti"] is not None:
+          diti = case["diti"]
+          self.assertEqual(geo.z(site, "z_start", diti), case["stl"][0] - 100)
+          self.assertEqual(geo.z(site, "z_max", diti), case["sml"][0] - 100)
+          self.assertEqual(geo.z(site, "z_travel", diti), case["paa"][3] - 100)
+    # The carrier's three reservoir sites (EVOware sites 4, 5, 6; site Y -14, 860, 1734, carrier Y
+    # 145, middle of the rows 411 into the labware): tips 4 and 5 meet on the middle.
+    geo, _ = case_geometry(logged[0])
+    tip1 = []
+    for evoware_site in (4, 5, 6):
+      site = LihaSite(1, evoware_site - 1, "DiTi Waste 3 Trough + Wash", TROUGH_100ML)
+      tip1.append(geo.tips(site).y)
+    self.assertEqual([y + 315 for y in tip1], [-14 + 411 - 145, 860 + 411 - 145, 1734 + 411 - 145])
+    # The rear reservoir (site 4) puts tip 1 behind Y 0, outside the LiHa's Y range: 8 tips cannot
+    # be centred on it (EVOware's spread, tip 1 at 252 - 630, could not either; no log uses it).
+    self.assertEqual(tip1, [-63, 811, 1685])
 
   def test_chute_drop_matches_every_logged_drop(self):
     drops = json.loads((HERE / "liha_logs/diti_waste_drops.json").read_text())["drops"]
