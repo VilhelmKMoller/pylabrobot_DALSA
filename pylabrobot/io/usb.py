@@ -347,12 +347,18 @@ class USB(IOBase):
           continue
 
       if self._serial_number is not None:
-        if dev._serial_number is None:
+        # dev._serial_number is pyusb's lazily filled cache (None until dev.serial_number is
+        # read), so read the property itself.
+        try:
+          serial_number = dev.serial_number
+        except (ValueError, usb.core.USBError):  # no string descriptor / language id
+          serial_number = None
+        if serial_number is None:
           raise RuntimeError(
             f"A serial number was specified for '{self.human_readable_device_name}', but the device does not have a serial number."
           )
 
-        if dev.serial_number != self._serial_number:
+        if serial_number != self._serial_number:
           continue
 
       devices.append(dev)
