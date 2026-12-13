@@ -1086,13 +1086,13 @@ class EVOBackend(TecanLiquidHandler):
     return diti
 
   @staticmethod
-  def _liha_check_ops(ops: Sequence, allow_mix: bool = False) -> float:
+  def _liha_check_ops(ops: Sequence, allow_mix: bool = False, allow_height: bool = False) -> float:
     """The one volume of the ops; refuses settings the liquid class decides on EVOware (and
-    ``op.mix`` unless ``allow_mix``)."""
+    ``op.mix`` unless ``allow_mix``, ``op.liquid_height`` unless ``allow_height``)."""
     for op in ops:
       unsupported = {
         "flow_rate": op.flow_rate,
-        "liquid_height": op.liquid_height,
+        "liquid_height": None if allow_height else op.liquid_height,
         "blow_out_air_volume": op.blow_out_air_volume,
         "mix": None if allow_mix else op.mix,
       }
@@ -1274,31 +1274,53 @@ class EVOBackend(TecanLiquidHandler):
     ``flow_rate`` must be the class's aspirate speed). A dispense's ``op.mix`` is refused.
     Right after ``liha_mix`` in the same wells with the same channels, the tips aspirate where they
     are and take no air gap (the mix's is still in the tips), as EVOware does.
+
+    ``op.liquid_height`` (mm above the labware's z_max, on every op or none): aspirate WITHOUT
+    liquid detection, for non-conductive DiTis: the tips go to that surface minus the class's
+    submerge and track from there (``liha.plan_aspirate(surface=...)``). The height must come from
+    a known volume and a checked volume-to-height relation; nothing confirms the liquid is there.
     """
     mixed, self._liha_mixed = self._liha_mixed, None
-    volume = self._liha_check_ops(ops, allow_mix=True)
+    volume = self._liha_check_ops(ops, allow_mix=True, allow_height=True)
+    heights = [op.liquid_height for op in ops]
+    if any(h is None for h in heights) and any(h is not None for h in heights):
+      raise ValueError("LiHa liquid_height: give it on every channel or on none")
+    known_level = heights[0] is not None
     site, column, row, tips = self._liha_target(ops, use_channels, trough_column)
     contents = self._liha_contents()
     full = [c for c in use_channels if contents.get(c) is not None]
     if full:
       raise RuntimeError(f"LiHa channels {full} already hold liquid or unknown contents; dispense first")
     lc = self._liha_with_mix(self._liha_lc(liquid_class, volume), ops)
-    self._liha_require_conductive(use_channels, "aspirate")
+    if not known_level:
+      self._liha_require_conductive(use_channels, "aspirate")
     geo = self._liha_geometry()
     geo.machine.validate_volume(volume)
     diti = self._liha_diti(ops)
+    surface = None
+    if known_level:
+      bottom = geo.z(site, "z_max", diti)
+      surface = [geo.z_range] * geo.machine.tip_count
+      for channel, h in zip(use_channels, heights):
+        if not (math.isfinite(float(h)) and h >= 0):
+          raise ValueError(f"liquid_height must be >= 0 mm, got {h}")
+        surface[channel] = bottom + round(10 * float(h))
     await self._liha_require_tips(use_channels, mounted=True)
     plunger = await self._liha_report("RPP", 0)
     after_mix_z = None
-    if mixed is not None and mixed[:4] == (site, column, row, tips):
+    if not known_level and mixed is not None and mixed[:4] == (site, column, row, tips):
       after_mix_z = await self._liha_still_at(geo.tips(site, column, row, tips[0]), tips, mixed[4])
     plan = liha.plan_aspirate(
-      geo, lc, site, column, row, tips, volume, diti, plunger, after_mix_z, multi=multi
+      geo, lc, site, column, row, tips, volume, diti, plunger, after_mix_z, multi=multi,
+      surface=surface,
     )
     for channel in use_channels:
       contents[channel] = UNKNOWN
     await self._liha_execute(plan.search, use_channels)
-    detected = await self._liha_report("RPZ", 0)
+    if plan.known is not None:
+      detected = plan.known
+    else:
+      detected = await self._liha_report("RPZ", 0)
     await self._liha_execute(plan.finish(detected), use_channels)
     for channel in use_channels:
       # multi: (still to dispense, class, aspirated volume); the excess is not counted

@@ -504,11 +504,16 @@ class LihaOperationTests(_Backend):
     self.fake.sent.clear()
     for what, kwargs in [
       ("flow_rate", dict(flow_rates=[100] * 8)),
-      ("liquid_height", dict(liquid_height=[2] * 8)),
       ("blow_out_air_volume", dict(blow_out_air_volume=[5] * 8)),
     ]:
       with self.subTest(what), self.assertRaisesRegex(NotImplementedError, what):
         await self.lh.aspirate(self.plate["A1:H1"], vols=[100] * 8, **kwargs)
+    # liquid_height is for aspirating without detection; a dispense refuses it
+    with self.assertRaisesRegex(NotImplementedError, "liquid_height"):
+      await self.backend.dispense(
+        [SingleChannelDispense(resource=w, offset=Coordinate.zero(), tip=None, volume=100,
+                               flow_rate=None, liquid_height=2, blow_out_air_volume=None, mix=None)
+         for w in self.plate["A1:H1"]], list(range(8)))
     with self.assertRaisesRegex(NotImplementedError, "same volume"):
       await self.lh.aspirate(self.plate["A1:H1"], vols=[100] * 7 + [50])
     with self.assertRaisesRegex(NotImplementedError, "consecutive rows"):
@@ -704,6 +709,35 @@ class LihaOperationTests(_Backend):
     await self.lh.aspirate(self.plate["A1:H1"], vols=[150] * 8, liquid_class="Water wet contact")
     await self.lh.dispense(self.plate["A1:H1"], vols=[150] * 8)
     self.assertEqual(self.fake.plunger, [60] * 8)
+
+  async def test_known_level_aspirate_without_detection(self):
+    """liquid_height: non-conductive DiTis aspirate at the given surface, no MDT."""
+    box = self._conductive_box()
+    await self.lh.pick_up_tips(box["A2:H2"])  # non-conductive column
+    self.fake.sent.clear()
+    trough = self.trough.get_item(0)
+    tips = list(range(1, 9))
+    lc = self.lib.liha("Water free dispense", 150)
+    await self.lh.aspirate([trough] * 8, vols=[150] * 8, spread="custom", liquid_height=[20.0] * 8)
+    bottom = self.geo.z(TROUGH, "z_max", DITI)
+    asp = liha.plan_aspirate(
+      self.geo, lc, TROUGH, 1, 1, tips, 150, DITI, [30] * 8, surface=[bottom + 200] * 8
+    )
+    submerged = bottom + 200 - liha._lc_values(lc, self.geo).submerge()
+    self.assertEqual(asp.known, [submerged] * 8)
+    expected = liha.plan_strings(asp.search) + liha.plan_strings(asp.finish(asp.known))
+    self.assertEqual(self.moves(), self.without_rts(expected))
+    self.assertFalse(any(c.startswith(("MDT", "SDM", "SML")) for c in self.c5()))
+    self.assertIn("MAZ" + ",".join([str(submerged)] * 8), self.c5("MAZ"))
+    held = liha.aspirated_steps(lc, self.geo, 150, 30)
+    self.assertEqual(self.fake.plunger, [held] * 8)
+    await self.lh.dispense(self.plate["A1:H1"], vols=[150] * 8)
+    # refusals before anything moves: too little liquid, mixed heights, above z_start
+    self.fake.sent.clear()
+    for heights in ([0.0] * 8, [20.0] * 7 + [None], [500.0] * 8):
+      with self.assertRaises(ValueError, msg=str(heights)):
+        await self.lh.aspirate([trough] * 8, vols=[150] * 8, spread="custom", liquid_height=heights)
+    self.assertEqual(self.moves(), [])
 
   async def test_liha_box_carries_its_correction(self):
     """A labware correction for the box's model applies wherever the box is used."""

@@ -673,6 +673,9 @@ class AspiratePlan:
 
   search: Plan
   finish_args: dict
+  # without detection (``plan_aspirate(surface=...)``): where the tips stand after ``search``, per
+  # tip 1..n (the Z an MDT would have reported); ``finish(plan.known)``
+  known: Optional[List[int]] = None
 
   def finish(self, detected: Sequence[int]) -> Plan:
     return _aspirate_finish(detected=detected, **self.finish_args)
@@ -690,8 +693,18 @@ def plan_aspirate(
   plunger: Sequence[int],
   after_mix_z: Optional[int] = None,
   multi: bool = False,
+  surface: Optional[Sequence[int]] = None,
 ) -> AspiratePlan:
   """EVOware "Aspirate" with liquid level detection, single mode, ``volume`` uL per tip.
+
+  ``surface``: aspirate WITHOUT liquid detection, for non-conductive DiTis: the liquid surface's Z
+  per tip 1..n (firmware units, e.g. labware z_max + 10 * the liquid's height in mm; only the
+  values of ``tips`` are used). Instead of the search (SDM ... MDT) the tips go down at the class's
+  detection speed (SSZ, MAZ) to the surface minus the class's submerge, as if MDT had stopped
+  there; the rest is the same (tracking, retract above the surface, air gap). Not an EVOware
+  sequence (EVOware's classes here all detect): its commands are the ones of the detecting
+  aspirate. Refused when the tips or their tracking would go below the labware's z_max, or the
+  surface is above its z_start; not with ``after_mix_z``, multi or a class that mixes.
 
   ``multi``: multi-pipetting mode (the class's Multi sub-class), for dispensing ``volume`` in
   portions (``plan_dispense(multi_volume=...)``). As logged (EVO_20251105_141010/141257, worklist,
@@ -749,6 +762,24 @@ def plan_aspirate(
     if start < 0 or start + steps + fw.steps(mode.trail_air_gap) > geo.machine.diluter_steps:
       raise ValueError(f"tip {tip} aspiration exceeds dilutor stroke")
   depth = tracking(calibrated, lw.area)
+  known: Optional[List[int]] = None
+  if surface is not None:
+    if after_mix_z is not None or multi or lc.aspirate_mix is not None:
+      raise NotImplementedError("aspirating without detection: not after a mix, multi or mixing")
+    if len(surface) != n:
+      raise ValueError(f"surface must have {n} values")
+    bottom = geo.z(site, "z_max", diti)
+    top = geo.z(site, "z_start", diti)
+    known = [geo.z_range] * n
+    for tip in tips:
+      z = int(surface[tip - 1]) - fw.submerge()
+      if int(surface[tip - 1]) > top:
+        raise ValueError(f"tip {tip}: liquid surface Z {surface[tip - 1]} is above z_start {top}")
+      if z - depth < bottom:
+        raise ValueError(
+          f"tip {tip}: aspirating at Z {z} with {depth} tracking goes below z_max {bottom}"
+        )
+      known[tip - 1] = z
 
   plan = Plan()
   if after_mix_z is None:
@@ -764,6 +795,15 @@ def plan_aspirate(
     plan.add("SHZ", *_each(n, tips, after_mix_z, geo.z_range))
     plan.add("RTS")
     z_after = _each(n, tips, after_mix_z, geo.z_range)
+  if known is not None:
+    plan.add("SSZ", *_each(n, tips, fw.search_speed))
+    plan.add("MAZ", *_per_tip(n, tips, known))
+    plan.add("SHZ", *z_after)
+    return AspiratePlan(
+      plan,
+      dict(geo=geo, fw=fw, tips=tips, steps=steps, depth=depth, mode=mode, multi=multi),
+      known,
+    )
   plan.add("SDM", *fw.detection_mode)
   plan.add("SSL", *_each(n, tips, fw.search_speed))
   plan.add("SDL", *_each(n, tips, fw.retract_distance))
