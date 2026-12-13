@@ -214,8 +214,8 @@ class RoMaAsArmTests(unittest.IsolatedAsyncioTestCase):
     evo = EVOBackend(diti_count=8)
     absent = {EVOBackend.MCA} | (set() if roma_present else {EVOBackend.ROMA})
 
-    async def send_command(module, command, params=None):
-      if module in absent and command in ("PIA", "PIB"):
+    async def send_command(module, command, params=None, **kwargs):
+      if module == EVOBackend.LIHA2 or (module in absent and command in ("PIA", "PIB")):
         raise TecanError("Device not implemented", module, 5)
       if module == EVOBackend.ROMA and command == "RPX" and params == [5]:
         return {"data": [11285]}  # RoMa X range on an EVO 150 (1315 mm deck)

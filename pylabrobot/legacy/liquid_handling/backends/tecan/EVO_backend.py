@@ -41,7 +41,7 @@ from pylabrobot.legacy.liquid_handling.backends.tecan.liha_firmware import LihaF
 from pylabrobot.legacy.liquid_handling.backends.tecan.liha_firmware_commands import (
   COMMANDS as LIHA_COMMANDS,
 )
-from pylabrobot.legacy.liquid_handling.backends.tecan import x_layout
+from pylabrobot.legacy.liquid_handling.backends.tecan import evo_arms, x_layout
 from pylabrobot.legacy.liquid_handling.errors import ChannelizedError
 from pylabrobot.resources.errors import HasTipError, NoTipError
 from pylabrobot.resources.itemized_resource import ItemizedResource
@@ -103,12 +103,15 @@ class TecanLiquidHandler(LiquidHandlerBackend, metaclass=ABCMeta):
     packet_read_timeout: int = 120,
     read_timeout: int = 300,
     write_timeout: int = 300,
+    serial_number: Optional[str] = None,
   ):
     """
 
     Args:
       packet_read_timeout: The timeout for reading packets from the Tecan machine in seconds.
       read_timeout: The timeout for reading from the Tecan machine in seconds.
+      serial_number: USB serial number of the instrument, to choose one of several EVOs
+        connected to the same computer. None: the first EVO found.
     """
 
     super().__init__()
@@ -119,6 +122,7 @@ class TecanLiquidHandler(LiquidHandlerBackend, metaclass=ABCMeta):
       write_timeout=write_timeout,
       id_vendor=0x0C47,
       id_product=0x4000,
+      serial_number=serial_number,
     )
 
     self._cache: Dict[str, List[Optional[int]]] = {}
@@ -223,6 +227,7 @@ class EVOBackend(TecanLiquidHandler):
   """
 
   LIHA = "C5"
+  LIHA2 = "C7"  # usual address of a second LiHa; the detected one is ``liha2_module``
   ROMA = "C1"
   MCA = "W1"
   PNP = "W2"
@@ -247,6 +252,12 @@ class EVOBackend(TecanLiquidHandler):
     labware_corrections: Optional[
       Mapping[str, Union[LabwareCorrection, Sequence[LabwareCorrection]]]
     ] = None,
+    broken_channels: Sequence[int] = (),
+    liha_flush_position: Tuple[int, int, int] = (45, 1031, 1200),
+    liha2_flush_position: Optional[Tuple[int, int, int]] = None,
+    liha2_broken_channels: Sequence[int] = (),
+    init_read_timeout: int = 300,
+    serial_number: Optional[str] = None,
   ):
     """Create a new EVO interface.
 
@@ -263,12 +274,25 @@ class EVOBackend(TecanLiquidHandler):
         TipOffset); check it against the instrument's settings.
       liha_diluter_steps: LiHa dilutor full steps per stroke.
       liha_wash_max_speed: LiHa dilutor speed in uL/s for washing and emptying.
+      broken_channels: LiHa channels (0-based) whose dilutor is out of service (EVOware's
+        ``BrokenTips``): left out of the plunger initialization and flush, kept raised.
+      liha_flush_position: (X, Y, Z) in firmware units where ``initialize`` initializes and
+        flushes the LiHa plungers and then parks the LiHa (raised): over this instrument's wash
+        station. EVOware's start-up uses the same place (e.g. (3045, 1031, 630) on a deck with
+        the wash station further right).
+      liha2_flush_position: the same for a second LiHa (module C7). Required when one is
+        installed: ``initialize`` refuses before any motion otherwise.
+      liha2_broken_channels: ``broken_channels`` of the second LiHa.
+      init_read_timeout: read timeout in seconds for the arm initializations (PIA); a RoMa took
+        over 120 s after power-on.
+      serial_number: USB serial number, to choose one of several EVOs on the same computer.
     """
 
     super().__init__(
       packet_read_timeout=packet_read_timeout,
       read_timeout=read_timeout,
       write_timeout=write_timeout,
+      serial_number=serial_number,
     )
 
     if liha_dilutor_volume is not None and liha_dilutor_volume not in liha.DILUTOR_SIZES:
@@ -278,6 +302,15 @@ class EVOBackend(TecanLiquidHandler):
     self.liha_tip_offset = liha_tip_offset
     self.liha_diluter_steps = liha_diluter_steps
     self.liha_wash_max_speed = liha_wash_max_speed
+    self.broken_channels = tuple(sorted(set(broken_channels)))
+    self.liha_flush_position = tuple(liha_flush_position)
+    self.liha2_flush_position = None if liha2_flush_position is None else tuple(liha2_flush_position)
+    self.liha2_broken_channels = tuple(sorted(set(liha2_broken_channels)))
+    for name, pos in (("liha_flush_position", self.liha_flush_position),
+                      ("liha2_flush_position", self.liha2_flush_position)):
+      if pos is not None and (len(pos) != 3 or not all(type(v) is int for v in pos)):
+        raise ValueError(f"{name} must be three integers (X, Y, Z), got {pos!r}")
+    self.init_read_timeout = init_read_timeout
     self._liha_dilutor_warning_emitted = False
     self._num_channels: Optional[int] = None
     self.diti_count = diti_count
@@ -292,6 +325,14 @@ class EVOBackend(TecanLiquidHandler):
     # channels [num_channels - diti_count, num_channels) configured for disposable tips
 
     self._liha_connected: Optional[bool] = None
+    self._liha2_connected: Optional[bool] = None
+    # Arms found by ``detect_arms`` (firmware identification, read-only), in EVOware's start-up
+    # order. ``liha2_module`` is the second LiHa's address (C7 on LHA-015; C6/C8 elsewhere).
+    self.arms: List[evo_arms.DiscoveredArm] = []
+    self.liha2_module = EVOBackend.LIHA2
+    # Arms that ``initialize`` homes (PIA) but nothing else drives yet: second RoMa, PnPs, a
+    # second MCA, a third LiHa. By module; generic firmware access through ``EVOArm``.
+    self.extra_arms: Dict[str, "EVOArm"] = {}
     self._roma_connected: Optional[bool] = None
     self._pnp_connected: Optional[bool] = None
     self._mca_connected: Optional[bool] = None
@@ -355,6 +396,14 @@ class EVOBackend(TecanLiquidHandler):
     if self._liha_connected is None:
       raise RuntimeError("liha_connected not set, forgot to call `setup`?")
     return self._liha_connected
+
+  @property
+  def liha2_connected(self) -> bool:
+    """Whether a second LiHa (``liha2_module``, usually C7) is present on the robot."""
+
+    if self._liha2_connected is None:
+      raise RuntimeError("liha2_connected not set, forgot to call `setup`?")
+    return self._liha2_connected
 
   @property
   def roma_connected(self) -> bool:
@@ -421,9 +470,65 @@ class EVOBackend(TecanLiquidHandler):
   # initialization.
   ARM_INITIALIZED_CODES = {
     LIHA: frozenset({0}) | LIHA_RAISE_Z_AFTER,
+    LIHA2: frozenset({0}) | LIHA_RAISE_Z_AFTER,
     MCA: frozenset({0, 25}),
     ROMA: frozenset({0, 9}),
   }
+
+  KIND_INITIALIZED_CODES = {
+    evo_arms.ArmKind.LIHA: frozenset({0}) | LIHA_RAISE_Z_AFTER,
+    evo_arms.ArmKind.MCA: frozenset({0, 25}),
+    evo_arms.ArmKind.ROMA: frozenset({0, 9}),
+    evo_arms.ArmKind.PNP: frozenset({0, 9}),
+  }
+
+  def _arm_kind(self, module: str) -> evo_arms.ArmKind:
+    for arm in self.arms:
+      if arm.module == module:
+        return arm.kind
+    return evo_arms.CORE_MODULES.get(module, evo_arms.ArmKind.UNKNOWN)
+
+  async def detect_arms(self) -> List[evo_arms.DiscoveredArm]:
+    """Find every arm and its kind from its firmware identification (RFV; read-only, nothing
+    moves) and refuse an arm of a kind PLR does not know (e.g. an Air LiHa or MCA384) before
+    any motion. Sets ``arms`` and ``liha2_module``."""
+    arms = await evo_arms.discover_arms(self.send_command)
+    unknown = [a for a in arms if a.kind == evo_arms.ArmKind.UNKNOWN]
+    if unknown:
+      raise ValueError(
+        "arms of an unknown kind: "
+        + ", ".join(f"{a.module} ({a.firmware!r})" for a in unknown)
+        + "; nothing was moved"
+      )
+    self.arms = arms
+    lihas = [a.module for a in arms if a.kind == evo_arms.ArmKind.LIHA]
+    if lihas and lihas[0] != EVOBackend.LIHA:
+      raise ValueError(f"LiHas at {lihas} but none at {EVOBackend.LIHA}; nothing was moved")
+    self.liha2_module = lihas[1] if len(lihas) > 1 else EVOBackend.LIHA2
+    return arms
+
+  def _arms_of(self, kind: evo_arms.ArmKind) -> List[str]:
+    return [a.module for a in self.arms if a.kind == kind]
+
+  def _extra_arm_modules(self) -> List[str]:
+    """Detected arms outside the ones the backend drives (LiHa C5, second LiHa, MCA at W1, RoMa
+    at C1), in start-up order."""
+    driven = {EVOBackend.LIHA, self.liha2_module, EVOBackend.MCA, EVOBackend.ROMA}
+    driven_kinds = {
+      EVOBackend.LIHA: evo_arms.ArmKind.LIHA,
+      self.liha2_module: evo_arms.ArmKind.LIHA,
+      EVOBackend.MCA: evo_arms.ArmKind.MCA,
+      EVOBackend.ROMA: evo_arms.ArmKind.ROMA,
+    }
+    return [a.module for a in self.arms
+            if a.module not in driven or driven_kinds[a.module] != a.kind]
+
+  async def arm_envelopes(self) -> List[evo_arms.ArmEnvelope]:
+    """Machine range of every axis of every detected arm (``evo_arms.read_envelope``;
+    read-only)."""
+    if not self.arms:
+      await self.detect_arms()
+    return await evo_arms.read_envelopes(self.send_command, self.arms)
 
   async def arm_initialized(self, module: str) -> Optional[bool]:
     """Whether the arm at ``module`` reports every axis initialized (REE, read-only).
@@ -441,7 +546,11 @@ class EVOBackend(TecanLiquidHandler):
     text = data[0] if data else None
     if not isinstance(text, str) or not text or not all("@" <= c <= "_" for c in text):
       return False
-    return all(ord(c) - 64 in self.ARM_INITIALIZED_CODES[module] for c in text)
+    codes = self.ARM_INITIALIZED_CODES.get(module)
+    if codes is None or (self.arms and module not in (EVOBackend.LIHA, EVOBackend.MCA,
+                                                       EVOBackend.ROMA)):
+      codes = self.KIND_INITIALIZED_CODES[self._arm_kind(module)]
+    return all(ord(c) - 64 in codes for c in text)
 
   async def setup(self, skip_initialization: bool = False, force_initialization: bool = False):
     """Connect, and initialize the arms unless they are all initialized already.
@@ -470,11 +579,12 @@ class EVOBackend(TecanLiquidHandler):
     await super().setup()
     self.initialization_skipped = False
 
+    await self.detect_arms()  # read-only; refuses unknown arm kinds before any motion
     if skip_initialization:
       await self._connect_without_initialization()
       return
     if not force_initialization:
-      states = {m: await self.arm_initialized(m) for m in (EVOBackend.LIHA, EVOBackend.MCA, EVOBackend.ROMA)}
+      states = {a.module: await self.arm_initialized(a.module) for a in self.arms}
       installed = {m: ok for m, ok in states.items() if ok is not None}
       if installed and all(installed.values()):
         logging.getLogger(__name__).info(
@@ -490,10 +600,39 @@ class EVOBackend(TecanLiquidHandler):
 
   async def initialize(self):
     """Full EVO initialization on an open connection: all arms homed and parked,
-    MCA plunger initialized, LiHa plungers initialized and flushed."""
-    self._liha_connected = await self.setup_arm(EVOBackend.LIHA)
-    self._mca_connected = await self.setup_arm(EVOBackend.MCA)
-    self._roma_connected = await self.setup_arm(EVOBackend.ROMA)
+    MCA plunger initialized, LiHa plungers initialized and flushed.
+
+    Order as EVOware's start-up: arms PIA left to right (LiHa, second LiHa, MCA, RoMa), X axes
+    re-initialized right to left (RoMa, then the LiHas), then each LiHa's plungers initialized and
+    flushed at its flush position (second LiHa first) and the LiHa parked there, raised."""
+    # Before any motion: the arms by firmware identification, and a second LiHa must have its
+    # own flush position.
+    if not self.arms:
+      await self.detect_arms()
+    present = {a.module: a.kind for a in self.arms}
+    liha2_present = present.get(self.liha2_module) == evo_arms.ArmKind.LIHA
+    if liha2_present and self.liha2_flush_position is None:
+      raise ValueError(
+        f"a second LiHa ({self.liha2_module}) is installed: set liha2_flush_position (EVOware "
+        "flushes it over its own wash station); nothing was moved"
+      )
+    extra = self._extra_arm_modules()
+    self._liha_connected = (present.get(EVOBackend.LIHA) == evo_arms.ArmKind.LIHA
+                            and await self.setup_arm(EVOBackend.LIHA))
+    self._liha2_connected = liha2_present and await self.setup_arm(self.liha2_module)
+    # extra LiHas next, then MCA / PnPs, then RoMas: EVOware's left-to-right PIA order
+    for module in [m for m in extra if present[m] == evo_arms.ArmKind.LIHA]:
+      await self.setup_arm(module)
+    self._mca_connected = (present.get(EVOBackend.MCA) == evo_arms.ArmKind.MCA
+                           and await self.setup_arm(EVOBackend.MCA))
+    for module in [m for m in extra if present[m] in (evo_arms.ArmKind.MCA, evo_arms.ArmKind.PNP)]:
+      await self.setup_arm(module)
+    self._pnp_connected = any(k == evo_arms.ArmKind.PNP for k in present.values())
+    self._roma_connected = (present.get(EVOBackend.ROMA) == evo_arms.ArmKind.ROMA
+                            and await self.setup_arm(EVOBackend.ROMA))
+    for module in [m for m in extra if present[m] == evo_arms.ArmKind.ROMA]:
+      await self.setup_arm(module)
+    self.extra_arms = {m: EVOArm(self, m) for m in extra}
 
     # Park X from the firmware X ranges (they depend on the EVO size and the installed arms),
     # checked against the deck and the measured arm separations before anything is parked.
@@ -506,8 +645,13 @@ class EVOBackend(TecanLiquidHandler):
       self.mca = Mca(self, EVOBackend.MCA)
       mca_range = await self.mca.report_x_param(5)
     park_x = x_layout.park_x_targets(roma_range, mca_range)
+    if self.liha2_connected and self.roma_connected:
+      self._check_liha2_clear_of_roma(park_x["roma"])
 
-    if self.roma_connected:  # position_initialization_x in reverse order from setup_arm
+    # position_initialization_x in reverse order from setup_arm (right to left)
+    for module in reversed([m for m in extra if present[m] == evo_arms.ArmKind.ROMA]):
+      await self.extra_arms[module].position_initialization_x()
+    if self.roma_connected:
       await self.roma.position_initialization_x()
       # RoMa first: it is rightmost, so the MCA then parks towards a parked RoMa.
       await self._park_roma(park_x["roma"])
@@ -518,27 +662,104 @@ class EVOBackend(TecanLiquidHandler):
       # PIA does not initialize the plunger (MCA manual p.34); EVOware runs PID here.
       await self.mca_initialize_head_drive()
 
+    for module in reversed([m for m in extra if present[m] in (evo_arms.ArmKind.MCA,
+                                                                evo_arms.ArmKind.PNP)]):
+      await self.extra_arms[module].position_initialization_x()
+    for module in reversed([m for m in extra if present[m] == evo_arms.ArmKind.LIHA]):
+      await self.extra_arms[module].position_initialization_x()
+    if self.liha2_connected:
+      self.liha2 = LiHa(self, self.liha2_module)
+      await self.liha2.position_initialization_x()
     if self.liha_connected:
       self.liha = LiHa(self, EVOBackend.LIHA)
       await self.liha.position_initialization_x()
 
-
-
+    if not self.liha_connected:
+      self._num_channels = 0
+      return
     self._num_channels = await self.liha.report_number_tips()
     self._x_range = await self.liha.report_x_param(5)
     self._y_range = (await self.liha.report_y_param(5))[0]
     self._z_range = (await self.liha.report_z_param(5))[0]
 
-    # Initialize plungers. Assumes wash station assigned at rail 1.
-    await self.liha.set_z_travel_height([self._z_range] * self.num_channels)
-    await self.liha.position_absolute_all_axis(45, 1031, 90, [1200] * self.num_channels)
-    await self.liha.initialize_plunger(self._bin_use_channels(list(range(self.num_channels))))
-    await self.liha.position_valve_logical([1] * self.num_channels)
-    await self.liha.move_plunger_relative([100] * self.num_channels)
-    await self.liha.position_valve_logical([0] * self.num_channels)
-    await self.liha.set_end_speed_plunger([1800] * self.num_channels)
-    await self.liha.move_plunger_relative([-100] * self.num_channels)
-    await self.liha.position_absolute_all_axis(45, 1031, 90, [self._z_range] * self.num_channels)
+    if self.liha2_connected:
+      assert self.liha2_flush_position is not None
+      await self._flush_liha(
+        self.liha2,
+        await self.liha2.report_number_tips(),
+        (await self.liha2.report_z_param(5))[0],
+        self.liha2_flush_position,
+        self.liha2_broken_channels,
+      )
+    await self._flush_liha(
+      self.liha, self.num_channels, self._z_range, self.liha_flush_position, self.broken_channels
+    )
+
+  def _check_liha2_clear_of_roma(self, roma_park_x: int) -> None:
+    """Refuse, before the RoMa parks, a second-LiHa flush position too close to the RoMa park
+    (the larger measured arm separation, x_layout.EVO_SEPARATIONS)."""
+    assert self.liha2_flush_position is not None
+    gap = roma_park_x - self.liha2_flush_position[0]
+    need = max(x_layout.EVO_SEPARATIONS)
+    if gap < need:
+      raise ValueError(
+        f"second LiHa flush X {self.liha2_flush_position[0]} is {gap} from the RoMa park X "
+        f"{roma_park_x}; at least {need} needed"
+      )
+
+  async def _flush_liha(
+    self,
+    arm: "LiHa",
+    num_channels: int,
+    z_range: int,
+    position: Tuple[int, int, int],
+    broken: Sequence[int],
+  ) -> None:
+    """Initialize the plungers of the working channels and flush them at ``position`` (X, Y, Z);
+    then park the LiHa there, raised. Broken channels stay raised and get no plunger command
+    (empty parameter, as EVOware does)."""
+    x, y, z = position
+    if any(c < 0 or c >= num_channels for c in broken):
+      raise ValueError(f"broken channels {list(broken)} outside 0..{num_channels - 1}")
+    working = [c for c in range(num_channels) if c not in broken]
+
+    def per_channel(value: int) -> List[Optional[int]]:
+      return [None if c in broken else value for c in range(num_channels)]
+
+    await arm.set_z_travel_height([z_range] * num_channels)
+    await arm.position_absolute_all_axis(
+      x, y, 90, [z_range if c in broken else z for c in range(num_channels)]
+    )
+    if working:
+      try:
+        await arm.initialize_plunger(self._bin_use_channels(working))
+      except TecanError as e:
+        if e.error_code == 28:  # subdevice (dilutor) error: name the channels (RDS)
+          failed = await self._failed_dilutors(arm, num_channels)
+          e.failed_channels = failed  # type: ignore[attr-defined]
+          logging.getLogger(__name__).error(
+            "%s plunger initialization failed on channels %s (0-based; RDS); if a dilutor is out "
+            "of service, list it in broken_channels / liha2_broken_channels",
+            arm.module,
+            failed,
+          )
+        raise
+      await arm.position_valve_logical(per_channel(1))
+      await arm.move_plunger_relative(per_channel(100))
+      await arm.position_valve_logical(per_channel(0))
+      await arm.set_end_speed_plunger(per_channel(1800))
+      await arm.move_plunger_relative(per_channel(-100))
+    await arm.position_absolute_all_axis(x, y, 90, [z_range] * num_channels)
+
+  async def _failed_dilutors(self, arm: "LiHa", num_channels: int) -> List[int]:
+    """Channels (0-based) whose dilutor reports an error (RDS: one status per channel, the last
+    ``num_channels`` values)."""
+    try:
+      data = (await self.send_command(arm.module, "RDS"))["data"]
+    except TecanError:
+      return []
+    status = list(data)[-num_channels:]
+    return [c for c, v in enumerate(status) if v not in (0, "0")]
 
   async def _arm_present(self, module) -> bool:
     try:
@@ -551,14 +772,22 @@ class EVOBackend(TecanLiquidHandler):
 
   async def _connect_without_initialization(self):
     """Detect arms and read ranges; sends report commands only."""
-    self._liha_connected = await self._arm_present(EVOBackend.LIHA)
-    self._mca_connected = await self._arm_present(EVOBackend.MCA)
-    self._roma_connected = await self._arm_present(EVOBackend.ROMA)
+    if not self.arms:
+      await self.detect_arms()
+    present = {a.module: a.kind for a in self.arms}
+    self._liha_connected = present.get(EVOBackend.LIHA) == evo_arms.ArmKind.LIHA
+    self._liha2_connected = present.get(self.liha2_module) == evo_arms.ArmKind.LIHA
+    self._mca_connected = present.get(EVOBackend.MCA) == evo_arms.ArmKind.MCA
+    self._roma_connected = present.get(EVOBackend.ROMA) == evo_arms.ArmKind.ROMA
+    self._pnp_connected = any(k == evo_arms.ArmKind.PNP for k in present.values())
+    self.extra_arms = {m: EVOArm(self, m) for m in self._extra_arm_modules()}
     self._head96_installed = self.mca_connected
     if self.roma_connected:
       self.roma = RoMa(self, EVOBackend.ROMA)
     if self.mca_connected:
       self.mca = Mca(self, EVOBackend.MCA)
+    if self.liha2_connected:
+      self.liha2 = LiHa(self, self.liha2_module)
     if self.liha_connected:
       self.liha = LiHa(self, EVOBackend.LIHA)
       self._num_channels = await self.liha.report_number_tips()
@@ -570,23 +799,26 @@ class EVOBackend(TecanLiquidHandler):
 
   async def setup_arm(self, module):
     try:
-      if module == EVO.MCA:
+      is_mca = self._arm_kind(module) == evo_arms.ArmKind.MCA
+      if is_mca:
         await self.send_command(module, command="PIB")
 
-      await self.send_command(module, command="PIA")
+      await self.send_command(module, command="PIA", read_timeout=self.init_read_timeout)
     except TecanError as e:
       if e.error_code == 5:
         return False
       raise e
 
-    if module != EVO.MCA:
+    if not is_mca:
       await self.send_command(module, command="BMX", params=[2])
 
     return True
 
   async def _park_liha(self):
+    """Raise the LiHa and park it at its flush position (``liha_flush_position``)."""
+    x, y, _ = self.liha_flush_position
     await self.liha.set_z_travel_height([self._z_range] * self.num_channels)
-    await self.liha.position_absolute_all_axis(45, 1031, 90, [self._z_range] * self.num_channels)
+    await self.liha.position_absolute_all_axis(x, y, 90, [self._z_range] * self.num_channels)
 
   def _check_deck_size(self, roma_range: int) -> None:
     """Refuse a Tecan deck of another EVO size than the instrument (from the RoMa's X range)."""

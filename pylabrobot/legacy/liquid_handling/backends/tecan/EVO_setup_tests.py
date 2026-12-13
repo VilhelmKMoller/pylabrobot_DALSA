@@ -28,7 +28,7 @@ class EVOSetupTests(unittest.IsolatedAsyncioTestCase):
     self.assertTrue(await self.backend.setup_arm(EVOBackend.MCA))
     self.assertEqual(self.backend.send_command.await_args_list, [
       call(EVOBackend.MCA, command="PIB"),
-      call(EVOBackend.MCA, command="PIA"),
+      call(EVOBackend.MCA, command="PIA", read_timeout=300),
     ])
 
   async def test_mca_parking_sends_operator_validated_sequence(self):
@@ -44,7 +44,7 @@ class EVOSetupTests(unittest.IsolatedAsyncioTestCase):
   async def test_liha_setup_retains_initialization_and_x_release(self):
     self.assertTrue(await self.backend.setup_arm(EVOBackend.LIHA))
     self.assertEqual(self.backend.send_command.await_args_list, [
-      call(EVOBackend.LIHA, command="PIA"),
+      call(EVOBackend.LIHA, command="PIA", read_timeout=300),
       call(EVOBackend.LIHA, command="BMX", params=[2]),
     ])
 
@@ -70,6 +70,8 @@ class EVOSetupTests(unittest.IsolatedAsyncioTestCase):
   async def _reply(module, command, params=None, **kwargs):
     """Reports as on this EVO (EVOware log 2026-11-17): X ranges RoMa 17288, LiHa 13559, MCA
     15371."""
+    if module == EVOBackend.LIHA2:  # no second LiHa on this EVO
+      raise TecanError("Device not implemented", module, 5)
     if command == "RNT":
       return {"data": [8]}
     if command == "RPA":
@@ -122,7 +124,7 @@ class EVOSetupTests(unittest.IsolatedAsyncioTestCase):
     self.assertEqual(self.backend.num_channels, 8)
     commands = self.backend.send_command.await_args_list
     for module in (EVOBackend.LIHA, EVOBackend.MCA, EVOBackend.ROMA):
-      self.assertIn(call(module, command="PIA"), commands)
+      self.assertIn(call(module, command="PIA", read_timeout=300), commands)
     self.assertEqual(sum(c.args == ("W1",) and c.kwargs.get("command") == "PIA"
                          for c in commands), 2)  # setup_arm PIA + parking PIA
     self.assertTrue(any(c.kwargs.get("command") == "PID" for c in commands))
@@ -175,7 +177,7 @@ class EVOSetupTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(self.backend.initialization_skipped)
         commands = self.backend.send_command.await_args_list
         for module in (EVOBackend.LIHA, EVOBackend.MCA, EVOBackend.ROMA):
-          self.assertIn(call(module, command="PIA"), commands)
+          self.assertIn(call(module, command="PIA", read_timeout=300), commands)
         self.assertIn("PID", self._commands())
 
   async def test_force_initialization(self):
@@ -183,7 +185,7 @@ class EVOSetupTests(unittest.IsolatedAsyncioTestCase):
     await self.backend.setup(force_initialization=True)
     self.assertFalse(self.backend.initialization_skipped)
     for module in (EVOBackend.LIHA, EVOBackend.MCA, EVOBackend.ROMA):
-      self.assertIn(call(module, command="PIA"), self.backend.send_command.await_args_list)
+      self.assertIn(call(module, command="PIA", read_timeout=300), self.backend.send_command.await_args_list)
 
   async def test_absent_arm_does_not_prevent_skipping(self):
     self._ree(mca=None)
@@ -203,7 +205,13 @@ class EVOSetupTests(unittest.IsolatedAsyncioTestCase):
         return {"data": [8]}
       if command in ("RPX", "RPY", "RPZ"):
         return {"data": [2100] * 8}
-      return {"data": ["FW"]}
+      if command == "RFV":  # firmware identification as on LHA-016 (LiHa, MCA96, RoMa)
+        ids = {"C5": "LIHACU-V1.60-02/2010", "W1": "MCA-V1.21-04/2012",
+               "C1": "ROMACU-V2.21-09/2007"}
+        if module not in ids:
+          raise TecanError("Device not implemented", module, 5)
+        return {"data": [ids[module]]}
+      return {"data": []}
 
     self.backend.send_command.side_effect = reply
     lh = LiquidHandler(backend=self.backend, deck=EVO200Deck())
