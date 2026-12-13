@@ -165,8 +165,8 @@ class GoldenEvowareTests(unittest.TestCase):
       site = LihaSite(1, evoware_site - 1, "DiTi Waste 3 Trough + Wash", TROUGH_100ML)
       tip1.append(geo.tips(site).y)
     self.assertEqual([y + 315 for y in tip1], [-14 + 411 - 145, 860 + 411 - 145, 1734 + 411 - 145])
-    # The rear reservoir (site 4) puts tip 1 behind Y 0, outside the LiHa's Y range: 8 tips cannot
-    # be centred on it (EVOware's spread, tip 1 at 252 - 630, could not either; no log uses it).
+    # Tip 1 is behind Y 0 over the rear reservoir (site 4). That is within reach: the LiHa fetched
+    # DiTis at Y -348 from the rear site of grid 46 (2026-11-23). No EVOware log uses site 4.
     self.assertEqual(tip1, [-63, 811, 1685])
 
   def test_chute_drop_matches_every_logged_drop(self):
