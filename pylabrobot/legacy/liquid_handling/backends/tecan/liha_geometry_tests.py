@@ -10,6 +10,10 @@ from pylabrobot.legacy.liquid_handling.backends.tecan.deck_geometry import DeckG
 from pylabrobot.legacy.liquid_handling.backends.tecan.liha import LihaGeometry, LihaSite
 from pylabrobot.legacy.liquid_handling.backends.tecan.liha_tests import DITI_WASTE, WASH_WASTE
 from pylabrobot.legacy.liquid_handling.backends.tecan.mca_tests import _TipDiameter
+from pylabrobot.resources.tecan.tecan_decks import EVO200Deck
+from pylabrobot.resources.tecan.tip_carriers import MCA96_Carrier_4_pos
+from pylabrobot.resources.tecan.tip_racks import DiTi_1000ul_LiHa
+from pylabrobot.resources.tecan.wash import DiTi_Waste_3_Trough_Wash, add_100ml_troughs
 
 HERE = Path(__file__).parent / "test_data"
 LIHA_MACHINE = "[LihaMachine]\nTipCount=8\nTipOffset={}\nDilutorVolume=1000\nDiluterSteps=3000\nWashMaxSpeed=600\n"
@@ -56,12 +60,10 @@ def case_geometry(case) -> Tuple[LihaGeometry, LihaSite]:
   return LihaGeometry(config, case["z_range"] or 2100), site
 
 
-# "Trough 100ml": EVOware spread the tips (Y spacing 180 around the reservoir's centre) and added
-# 10 mm to every Z. The operator's rule (2026-12-12) keeps the centre and drops both: minimum
-# spacing (90), tips 4 and 5 on the middle, the labware's own heights. ``as_operator_rule`` turns a
-# logged step into that rule, so the logs still pin X, the centre and the heights.
+# "Trough 100ml": EVOware spread the tips (Y spacing 180 around the reservoir's centre). The
+# operator's rule (2026-12-12) keeps the centre at the minimum spacing (90), tips 4 and 5 on the
+# middle. ``as_operator_rule`` turns a logged step into that rule; the heights are EVOware's.
 TROUGH_100ML = "Trough 100ml"
-TROUGH_100ML_Z_ADDED = 100  # 1/10 mm
 
 
 def as_operator_rule(case) -> dict:
@@ -73,10 +75,7 @@ def as_operator_rule(case) -> dict:
   n = case["n_tips"]
   centre2 = 2 * y + (n - 1) * ys  # twice the centre Y of the tips used (exact)
   y_new = (centre2 - (n - 1) * liha.MIN_Y_SPACING) // 2
-  case["paa"] = [x, y_new, liha.MIN_Y_SPACING] + [v - TROUGH_100ML_Z_ADDED for v in z]
-  for code in ("stl", "sml"):
-    if code in case:
-      case[code] = [None if v is None else v - TROUGH_100ML_Z_ADDED for v in case[code]]
+  case["paa"] = [x, y_new, liha.MIN_Y_SPACING] + z
   return case
 
 
@@ -140,7 +139,7 @@ class GoldenEvowareTests(unittest.TestCase):
 
   def test_trough_100ml_follows_the_operator_rule(self):
     """No spreading: 8 tips at spacing 90, tips 4 and 5 on the reservoir's middle (where EVOware
-    centred its spread tips); heights 10 mm below EVOware's logged ones."""
+    centred its spread tips); heights as EVOware logged them (with the site's own 10 mm)."""
     cases = json.loads((HERE / "liha_logs/geometry_cases.json").read_text())["cases"]
     logged = [c for c in cases if c["labware"] == TROUGH_100ML and c["paa"][2] == 180]
     self.assertGreaterEqual(len(logged), 5)
@@ -154,9 +153,9 @@ class GoldenEvowareTests(unittest.TestCase):
         self.assertEqual(pos.y + 3.5 * 90, y + 3.5 * ys)
         if case["diti"] is not None:
           diti = case["diti"]
-          self.assertEqual(geo.z(site, "z_start", diti), case["stl"][0] - 100)
-          self.assertEqual(geo.z(site, "z_max", diti), case["sml"][0] - 100)
-          self.assertEqual(geo.z(site, "z_travel", diti), case["paa"][3] - 100)
+          self.assertEqual(geo.z(site, "z_start", diti), case["stl"][0])
+          self.assertEqual(geo.z(site, "z_max", diti), case["sml"][0])
+          self.assertEqual(geo.z(site, "z_travel", diti), case["paa"][3])
     # The carrier's three reservoir sites (EVOware sites 4, 5, 6; site Y -14, 860, 1734, carrier Y
     # 145, middle of the rows 411 into the labware): tips 4 and 5 meet on the middle.
     geo, _ = case_geometry(logged[0])
@@ -286,6 +285,56 @@ class PlrDeckEqualsCarrierCfgTests(_TipDiameter):
           )
     self.assertEqual(plr.diti_fetch(sites[0], 12), cfg.diti_fetch(sites[0], 12))
     self.assertEqual(plr.diti_waste(DITI_WASTE), cfg.diti_waste(DITI_WASTE))
+
+
+class Trough100mlTests(_TipDiameter):
+  """The three 100 ml reservoirs as taught on the robot (2026-12-17)."""
+
+  DITI = "DiTi 1000ul LiHa"
+
+  def setUp(self):
+    super().setUp()
+    deck = EVO200Deck()
+    deck.get_resource("wash_station").unassign()
+    carrier = DiTi_Waste_3_Trough_Wash("wash_carrier")
+    deck.assign_child_resource(carrier, rails=1)
+    tips = MCA96_Carrier_4_pos("tips")
+    deck.assign_child_resource(tips, rails=46)
+    tips[3] = DiTi_1000ul_LiHa("rack")
+    add_100ml_troughs(carrier)
+    self.geo = LihaGeometry(DeckGeometry(deck, {}), 2100, cfg_geometry().machine)
+
+  @staticmethod
+  def site(evoware_site):
+    return LihaSite(1, evoware_site - 1, "DiTi Waste 3 Trough + Wash", TROUGH_100ML)
+
+  def test_taught_positions(self):
+    for evoware_site, y in ((4, -30), (5, 811), (6, 1705)):
+      self.assertEqual(self.geo.tips(self.site(evoware_site)), liha.Position(260, y, 90))
+
+  def test_heights(self):
+    """With 1000 ul DiTis at Z 623 the operator measured 10 mm to the bottom."""
+    for evoware_site in (4, 5, 6):
+      site = self.site(evoware_site)
+      heights = [self.geo.z(site, h, self.DITI) for h in liha.HEIGHTS]
+      self.assertEqual(heights, [1476, 1425, 1336, 523])
+      self.assertEqual(self.geo.lowest(site, self.DITI), 623)
+
+  def test_the_tips_stay_above_the_bottom(self):
+    from pylabrobot.legacy.liquid_handling.backends.tecan.EVO_backend import EVOBackend
+
+    lc = EVOBackend().liquid_classes.liha("Water free dispense", 100)
+    args = (self.geo, lc, self.site(5), 1, 1, list(range(1, 9)), 100, self.DITI, [0] * 8)
+    search = liha.plan_aspirate(*args).search.commands
+    self.assertEqual([p for c, p in search if c == "SML"], [[623] * 8])
+    with self.assertRaisesRegex(ValueError, "below the lowest Z 623"):
+      liha.plan_aspirate(*args, surface=[630] * 8)
+    liha.plan_aspirate(*args, surface=[700] * 8)
+
+  def test_other_labware_has_no_clearance(self):
+    geo = plr_geometry()
+    site = LihaSite(15, 2, "MP 3Pos", "Trough 300ml MCA96")
+    self.assertEqual(geo.lowest(site, self.DITI), geo.z(site, "z_max", self.DITI))
 
 
 if __name__ == "__main__":

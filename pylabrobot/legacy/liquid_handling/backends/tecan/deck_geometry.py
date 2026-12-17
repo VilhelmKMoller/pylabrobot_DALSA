@@ -126,6 +126,7 @@ def resolve_deck_geometry(
     0 if tip_volume is None else tip_volume,
     0 if tip_length is None else tip_length,
     count,
+    round(10 * getattr(resource, "bottom_clearance", 0)),
   )
   return grid, site_index, c, labware
 

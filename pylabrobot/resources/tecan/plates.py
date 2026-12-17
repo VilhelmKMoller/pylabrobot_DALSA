@@ -33,7 +33,12 @@ class TecanPlate(Plate, TecanResource):
     model: Optional[str] = None,
     z_travel: Optional[float] = None,
     tip_positions: Optional[TipPositions] = None,
+    bottom_clearance: float = 0,
   ):
+    """``bottom_clearance``: the LiHa's tips stay this far (mm) above ``z_max`` when they search for
+    liquid, aspirate or mix. ``z_max`` stays the bottom, so liquid heights are measured from it."""
+    if bottom_clearance < 0:
+      raise ValueError("bottom_clearance must be >= 0")
     super().__init__(
       name,
       size_x,
@@ -52,15 +57,19 @@ class TecanPlate(Plate, TecanResource):
     self.area = area
     self.z_travel = z_travel
     self.tip_positions = tip_positions
+    self.bottom_clearance = bottom_clearance
 
   def serialize(self) -> dict:
-    return {
+    data = {
       **super().serialize(),
       "z_start": self.z_start,
       "z_dispense": self.z_dispense,
       "z_max": self.z_max,
       "area": self.area,
     }
+    if self.bottom_clearance:
+      data["bottom_clearance"] = self.bottom_clearance
+    return data
 
 
 def Microplate_96_Well_Lid(name: str) -> Lid:
@@ -972,6 +981,52 @@ def Trough_300ml_MCA96(name: str) -> TecanPlate:
       size_y=80.0,
       size_z=39.0,
       max_volume=300000,
+      name_prefix=name,
+    ),
+  )
+
+
+def Trough_100ml(name: str, to_front: float = 0.0, bottom_clearance: float = 10.0) -> TecanPlate:
+  """EVOware labware "Trough 100ml": a reservoir for the LiHa on carrier 322 "DiTi Waste 3 Trough +
+  Wash" (``wash.add_100ml_troughs`` puts the three there).
+
+  8 tips 9 mm apart in one column, the middle between tips 4 and 5 over the reservoir's middle.
+  Positions and heights from the instrument Carrier.cfg (130/96/130/726; z_max 2063, z_start 1161,
+  z_dispense 1250, z_travel 1110). z_max was checked with 1000 ul DiTis on an EVO 200: it is the
+  bottom. Area 1232 mm2 from two other instruments' Carrier.cfg (one had 12.6): times the 81.3 mm up
+  to z_dispense it gives the 100 ml. The outline is the carrier site's; the reservoir's is not measured.
+
+  Args:
+    to_front: shift of the tip positions towards the front of the deck, mm, where the reservoir does
+      not stand exactly where Carrier.cfg has it.
+    bottom_clearance: the tips stay this far (mm) above the bottom.
+  """
+  return TecanPlate(
+    name=name,
+    size_x=24.0,
+    size_y=84.0,
+    size_z=81.3,
+    model="Trough_100ml",
+    z_start=1161.0,
+    z_dispense=1250.0,
+    z_max=2063.0,
+    z_travel=1110.0,
+    area=1232.0,
+    tip_positions=TipPositions(1, 8, 13.0, 74.4 - to_front, 13.0, 11.4 - to_front),
+    bottom_clearance=bottom_clearance,
+    ordered_items=create_ordered_items_2d(
+      Well,
+      num_items_x=1,
+      num_items_y=1,
+      dx=0.0,
+      dy=0.0,
+      dz=0.0,
+      item_dx=24.0,
+      item_dy=84.0,
+      size_x=24.0,
+      size_y=84.0,
+      size_z=81.3,
+      max_volume=100000,
       name_prefix=name,
     ),
   )

@@ -169,12 +169,11 @@ DEFAULT_Y_SPACING = 90
 # Labware the LiHa refuses, with the reason (EVOware name -> reason). None at present.
 #
 # "Trough 100ml" (carrier 322 "DiTi Waste 3 Trough + Wash", sites 4-6) was here until 2026-12-13.
-# EVOware spread the 8 tips over it with Y spacing 180 around its centre and added 10 mm to every
-# Z (logs 2025-10-01, 2026-04-09). The operator ruled both out (2026-12-12): the tips do not spread
-# (all 8 at the minimum spacing, tips 4 and 5 centred on the middle of the reservoir) and the
-# heights are the labware's own, without the 10 mm. Both follow from the ordinary rules here: the
-# labware has 8 rows 90 apart (Carrier.cfg 1/8/8, y1 96, y2 726), so the Y spacing is 90 and tip n
-# goes over row n, which puts tips 4 and 5 on the middle; Z is the usual height formula.
+# EVOware spread the 8 tips over it with Y spacing 180 around its centre. The operator ruled that out
+# (2026-12-12): the tips stay at the minimum spacing, tips 4 and 5 centred on the middle of the
+# reservoir. That follows from the ordinary rules here: the labware has 8 rows 90 apart (Carrier.cfg
+# 1/8/8, y1 96, y2 726), so tip n goes over row n. The 10 mm EVOware seemed to add to every Z is the
+# height of those sites on the carrier (``LihaGeometry.z``).
 UNSUPPORTED_LABWARE: Dict[str, str] = {}
 
 HEIGHTS = ("z_travel", "z_start", "z_dispense", "z_max")
@@ -212,7 +211,7 @@ class LihaGeometry:
     X = 250 (grid - 1) + site_x + x1 - carrier_x + (column - 1) * column pitch
     Y(tip 1) = site_y + y1 - carrier_y + (row - 1) * row pitch - (tip - 1) * Y spacing
     Y spacing = row pitch (rounded) for 8-row labware, 90 for single-position labware
-    Z = z_range + carrier_z - labware height + offset
+    Z = z_range + carrier_z + site_z - labware height + offset
   where the offset is ``[LihaMachine] TipOffset`` without DiTis (-500 here) and the mounted DiTi's
   length (``tip_length`` of its labware, 326 for "DiTi 1000ul LiHa") with DiTis. LiHa arm offsets
   are 0. A labware with one column but more positions than rows (field 8 of the record, e.g. 96 for
@@ -331,12 +330,17 @@ class LihaGeometry:
   def z(self, where: LihaSite, which: str, diti: Optional[str] = None) -> int:
     """Z for the labware height ``which`` (z_travel, z_start, z_dispense or z_max), with the DiTi
     labware ``diti`` mounted, or bare DiTi adapters if None."""
-    carrier, _, lw = self._parts(where)
+    carrier, site, lw = self._parts(where)
     if which not in HEIGHTS:
       raise ValueError(f"unknown labware height {which!r}")
     offset = self.machine.tip_offset if diti is None else self.tip_length(diti)
     height: int = getattr(lw, which)
-    return self.z_range + carrier.z - height + offset + self._correction(where)[2]
+    return self.z_range + carrier.z + site.z - height + offset + self._correction(where)[2]
+
+  def lowest(self, where: LihaSite, diti: Optional[str] = None) -> int:
+    """Z the tips must not go below when they search for liquid, aspirate or mix: the labware's z_max
+    plus its ``bottom_clearance`` (0 unless the labware sets one)."""
+    return self.z(where, "z_max", diti) + self._parts(where)[2].bottom_clearance
 
   def diti_fetch(self, rack: LihaSite, column: int = 1, row: int = 1, tip: int = 1) -> DitiFetch:
     """Fetching DiTis from ``rack`` (no DiTis mounted): AGT starts at the rack's z_start and searches
@@ -768,7 +772,7 @@ def plan_aspirate(
       raise NotImplementedError("aspirating without detection: not after a mix, multi or mixing")
     if len(surface) != n:
       raise ValueError(f"surface must have {n} values")
-    bottom = geo.z(site, "z_max", diti)
+    bottom = geo.lowest(site, diti)
     top = geo.z(site, "z_start", diti)
     known = [geo.z_range] * n
     for tip in tips:
@@ -777,7 +781,8 @@ def plan_aspirate(
         raise ValueError(f"tip {tip}: liquid surface Z {surface[tip - 1]} is above z_start {top}")
       if z - depth < bottom:
         raise ValueError(
-          f"tip {tip}: aspirating at Z {z} with {depth} tracking goes below z_max {bottom}"
+          f"tip {tip}: aspirating at Z {z} with {depth} tracking goes below the lowest Z"
+          f" {bottom} (z_max + bottom clearance)"
         )
       known[tip - 1] = z
 
@@ -808,7 +813,7 @@ def plan_aspirate(
   plan.add("SSL", *_each(n, tips, fw.search_speed))
   plan.add("SDL", *_each(n, tips, fw.retract_distance))
   plan.add("STL", *_each(n, tips, geo.z(site, "z_start", diti)))
-  plan.add("SML", *_each(n, tips, geo.z(site, "z_max", diti), geo.z_range))
+  plan.add("SML", *_each(n, tips, geo.lowest(site, diti), geo.z_range))
   plan.add("SBL", *_each(n, tips, fw.submerge()))
   plan.add("SHZ", *_each(n, tips, z_travel, geo.z_range))
   plan.add("MDT", tip_mask(tips), None, None, None, *_each(n, tips, depth, 0))
@@ -1017,7 +1022,7 @@ def plan_dispense(
   plan.add("SSL", *_each(n, tips, fw.search_speed))
   plan.add("SDL", *_each(n, tips, fw.retract_distance))
   plan.add("STL", *_each(n, tips, z_start))
-  plan.add("SML", *_each(n, tips, geo.z(site, "z_max", diti), geo.z_range))
+  plan.add("SML", *_each(n, tips, geo.lowest(site, diti), geo.z_range))
   plan.add("SBL", *_each(n, tips, fw.submerge(dispense=True)))
   plan.add("MET", tip_mask(tips), None, None, None, *[0] * n)
   return DispensePlan(
@@ -1143,7 +1148,7 @@ def plan_mix(
     if start < 0 or start + fw.steps(volume) > geo.machine.diluter_steps:
       raise ValueError(f"tip {tip} mix exceeds dilutor stroke")
   pos = geo.tips(site, column, row, tips[0])
-  z_max = geo.z(site, "z_max", diti)
+  z_max = geo.lowest(site, diti)
   at_level = lc.aspirate_position == "liquid_level"
   _, _, lw = geo._parts(site)
   distance = 10 * volume / lw.area if at_level and lw.area > 0 else 0.0  # 1/10 mm, unrounded
@@ -1250,7 +1255,7 @@ def plan_detect_liquid(
   search.add("SSL", *_each(n, tips, fw.search_speed))
   search.add("SDL", *_each(n, tips, fw.retract_distance))
   search.add("STL", *_each(n, tips, geo.z(site, "z_start", diti)))
-  search.add("SML", *_each(n, tips, geo.z(site, "z_max", diti), geo.z_range))
+  search.add("SML", *_each(n, tips, geo.lowest(site, diti), geo.z_range))
   search.add("SBL", *_each(n, tips, 0))
   search.add("SHZ", *_each(n, tips, z_travel, geo.z_range))
   search.add("MDT", tip_mask(tips), None, None, None, *_each(n, tips, 0, 0))

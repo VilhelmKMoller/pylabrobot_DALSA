@@ -42,6 +42,8 @@ class EvowareLabware:
   tip_length: int
   positions: int = 0
   """Number of addressable positions for labware with a separate tip-position grid."""
+  bottom_clearance: int = 0
+  """The LiHa's tips stay this far (1/10 mm) above z_max. Not an EVOware field."""
 
 
 @dataclass(frozen=True)

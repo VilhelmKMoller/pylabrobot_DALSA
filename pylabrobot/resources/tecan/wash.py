@@ -6,6 +6,7 @@ from pylabrobot.resources.carrier import (
   create_resources,
 )
 from pylabrobot.resources.coordinate import Coordinate
+from pylabrobot.resources.tecan.plates import TecanPlate, Trough_100ml
 from pylabrobot.resources.tecan.tecan_resource import TecanResource, TipPositions
 from pylabrobot.resources.tecan.trash import TecanTrash
 
@@ -193,3 +194,35 @@ def DiTi_Waste_3_Trough_Wash(name: str) -> TecanWashStation:
     ),
     model="DiTi_Waste_3_Trough_Wash",
   )
+
+
+# Where the three 100 ml reservoirs stand on the DALSA lab's EVO 200 (LHA-016), mm in front of their
+# Carrier.cfg position, by EVOware site (4 = back, 6 = front). Taught by the operator on 2026-12-17: tip 1
+# at X 26.0, Y -3.0 / 81.1 / 170.5 mm on the LiHa's axes. The LiHa's Y may be negative.
+TROUGH_100ML_TO_FRONT = {4: 3.3, 5: 0.0, 6: 2.0}
+
+
+def add_100ml_troughs(
+  carrier: TecanWashStation,
+  to_front: Optional[Dict[int, float]] = None,
+  bottom_clearance: float = 10.0,
+  names: Optional[Dict[int, str]] = None,
+) -> Dict[int, TecanPlate]:
+  """Put the three "Trough 100ml" on a ``DiTi_Waste_3_Trough_Wash`` carrier; returns them by EVOware
+  site (4 = back, 5 = middle, 6 = front).
+
+  Args:
+    to_front: shift per EVOware site (mm, see ``Trough_100ml``); default ``TROUGH_100ML_TO_FRONT``.
+      Another instrument needs its own.
+    bottom_clearance: how far the tips stay above the bottom, mm.
+    names: resource name per EVOware site; default "<carrier name>_trough100_site<n>".
+  """
+  if carrier.model != "DiTi_Waste_3_Trough_Wash":
+    raise ValueError(f"{carrier.name} is not a DiTi_Waste_3_Trough_Wash carrier")
+  shifts = TROUGH_100ML_TO_FRONT if to_front is None else to_front
+  troughs = {}
+  for site in (4, 5, 6):
+    name = (names or {}).get(site, f"{carrier.name}_trough100_site{site}")
+    troughs[site] = Trough_100ml(name, shifts.get(site, 0.0), bottom_clearance)
+    carrier[7 - site] = troughs[site]
+  return troughs
