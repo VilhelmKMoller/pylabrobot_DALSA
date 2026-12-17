@@ -2425,7 +2425,23 @@ class Mca(EVOArm):
 class RoMa(EVOArm):
   """
   Provides firmware commands for the RoMa plate robot
+
+  Firmware before V2.20 has no window classes: there the vector table is loaded with the short SAA
+  and run with AAA, as EVOware does, and the RoMa drives to every vector exactly.
   """
+
+  @property
+  def has_classes(self) -> bool:
+    """Whether this RoMa's firmware (RFV, read by ``detect_arms``) has SAA's classes, STW and AAC."""
+    firmware = next((a.firmware for a in self.backend.arms if a.module == self.module), None)
+    return evo_arms.roma_has_classes(firmware)
+
+  def _params(self, *params: Optional[int]) -> List[Optional[int]]:
+    """``params``; without trailing empty ones on old firmware (EVOware sends it SFX10000)."""
+    values = list(params)
+    while not self.has_classes and values and values[-1] is None:
+      values.pop()
+    return values
 
   async def report_z_param(self, param: int) -> int:
     """Report current parameter for z-axis.
@@ -2480,7 +2496,7 @@ class RoMa(EVOArm):
       accel: acceleration in 1/10 mm/s^2
     """
 
-    await self.backend.send_command(module=self.module, command="SFX", params=[speed, accel])
+    await self.backend.send_command(module=self.module, command="SFX", params=self._params(speed, accel))
 
   async def set_fast_speed_y(self, speed: Optional[int], accel: Optional[int] = None):
     """Set fast speed and acceleration for Y-axis.
@@ -2490,7 +2506,7 @@ class RoMa(EVOArm):
       accel: acceleration in 1/10 mm/s^2
     """
 
-    await self.backend.send_command(module=self.module, command="SFY", params=[speed, accel])
+    await self.backend.send_command(module=self.module, command="SFY", params=self._params(speed, accel))
 
   async def set_fast_speed_z(self, speed: Optional[int], accel: Optional[int] = None):
     """Set fast speed and acceleration for Z-axis.
@@ -2500,7 +2516,7 @@ class RoMa(EVOArm):
       accel: acceleration in 1/10 mm/s^2
     """
 
-    await self.backend.send_command(module=self.module, command="SFZ", params=[speed, accel])
+    await self.backend.send_command(module=self.module, command="SFZ", params=self._params(speed, accel))
 
   async def set_fast_speed_r(self, speed: Optional[int], accel: Optional[int] = None):
     """Set fast speed and acceleration for R-axis.
@@ -2510,7 +2526,7 @@ class RoMa(EVOArm):
       accel: acceleration in 1/10 dg/s^2
     """
 
-    await self.backend.send_command(module=self.module, command="SFR", params=[speed, accel])
+    await self.backend.send_command(module=self.module, command="SFR", params=self._params(speed, accel))
 
   async def set_vector_coordinate_position(
     self,
@@ -2533,7 +2549,7 @@ class RoMa(EVOArm):
       r: absolute r position in 1/10 mm
       g: absolute g position in 1/10 mm
       speed: speed select, 0 - slow, 1 - fast
-      tw: target window class, set with STW
+      tw: target window class, set with STW (not used by firmware before V2.20)
 
     Raises:
       TecanError: if moving to the target position causes a collision
@@ -2553,13 +2569,15 @@ class RoMa(EVOArm):
     await self.backend.send_command(
       module=self.module,
       command="SAA",
-      params=[v, x, y, z, r, g, speed, 0, tw],
+      params=[v, x, y, z, r, g, speed, 0, tw] if self.has_classes else [v, x, y, z, r, g, speed],
     )
 
   async def action_move_vector_coordinate_position(self):
     """Starts coordinate movement, built by vector coordinate table."""
 
-    await self.backend.send_command(module=self.module, command="AAC")
+    await self.backend.send_command(
+      module=self.module, command="AAC" if self.has_classes else "AAA"
+    )
 
     EVOArm._pos_cache[self.module] = await self.report_x_param(0)
 
@@ -2581,7 +2599,7 @@ class RoMa(EVOArm):
       cur: maximal allowed current
     """
 
-    await self.backend.send_command(module=self.module, command="SGG", params=[speed, pwm, cur])
+    await self.backend.send_command(module=self.module, command="SGG", params=self._params(speed, pwm, cur))
 
   async def grip_plate(self, pos: int):
     """Grips plate at current X/Y/Z/R-position
@@ -2593,7 +2611,8 @@ class RoMa(EVOArm):
     await self.backend.send_command(module=self.module, command="AGR", params=[pos])
 
   async def set_target_window_class(self, wc: int, x: int, y: int, z: int, r: int, g: int):
-    """Sets drive parameters for the AAC command.
+    """Sets drive parameters for the AAC command. Does nothing on firmware without window classes
+    (before V2.20).
 
     Args:
       wc: window class, must be between 1 and 100
@@ -2604,6 +2623,8 @@ class RoMa(EVOArm):
       g: target window for g-axis in 1/10 mm
     """
 
+    if not self.has_classes:
+      return
     await self.backend.send_command(module=self.module, command="STW", params=[wc, x, y, z, r, g])
 
 

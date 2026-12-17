@@ -27,6 +27,7 @@ Everything here only reads (RFV / RPx); it never moves an arm.
 """
 
 import enum
+import re
 from dataclasses import dataclass
 from typing import Any, Awaitable, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
@@ -83,6 +84,26 @@ def classify(firmware: Optional[str]) -> Optional[ArmKind]:
     if text.startswith(prefix):
       return kind
   return ArmKind.UNKNOWN
+
+
+def firmware_version(firmware: Optional[str]) -> Optional[Tuple[int, int]]:
+  """(major, minor) of a firmware identification, e.g. (2, 0) for ``ROMACU-V2.00-10/2003``; None
+  when it names no version."""
+  match = re.search(r"-V(\d+)\.(\d+)", firmware or "")
+  return (int(match.group(1)), int(match.group(2))) if match else None
+
+
+# RoMa firmware that has parameter and window classes: SAA with ParamClass and WindowClass, STW and
+# AAC (RoMa CU manual 393 057 V1.20, document history). Older firmware (V2.00 on EVO-no-name, and on
+# LHA-013 until 2015) answers the longer SAA with error 3; EVOware drives it with the 7-parameter SAA
+# and AAA.
+ROMA_CLASSES_SINCE = (2, 20)
+
+
+def roma_has_classes(firmware: Optional[str]) -> bool:
+  """Whether this RoMa firmware takes SAA's classes, STW and AAC. True when it names no version."""
+  version = firmware_version(firmware)
+  return version is None or version >= ROMA_CLASSES_SINCE
 
 
 @dataclass(frozen=True)
