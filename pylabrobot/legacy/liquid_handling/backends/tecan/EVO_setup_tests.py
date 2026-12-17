@@ -130,8 +130,8 @@ class EVOSetupTests(unittest.IsolatedAsyncioTestCase):
     self.assertTrue(any(c.kwargs.get("command") == "PID" for c in commands))
     mca = [c.kwargs.get("command") for c in commands if c.kwargs.get("module", c.args[0] if c.args else None) == "W1"]
     # MCA: setup_arm, parking, then head drive (plunger) initialization as in EVOware
-    self.assertEqual(mca[mca.index("BMA") + 1:mca.index("BMA") + 8],
-                     ["RPA", "PAA", "PID", "ASH", "ASH", "SLP", "PPA"])
+    self.assertEqual(mca[mca.index("BMA") + 1:mca.index("BMA") + 9],
+                     ["RPA", "RPA", "PAA", "PID", "ASH", "ASH", "SLP", "PPA"])
     await lh.stop()
     self.backend.io.stop.assert_awaited_once()
 
@@ -179,6 +179,15 @@ class EVOSetupTests(unittest.IsolatedAsyncioTestCase):
         for module in (EVOBackend.LIHA, EVOBackend.MCA, EVOBackend.ROMA):
           self.assertIn(call(module, command="PIA", read_timeout=300), commands)
         self.assertIn("PID", self._commands())
+
+  async def test_mca_without_gripper(self):
+    # LHA-012: G not installed, REE GGGEG after power-on and @@@E@ once initialized.
+    for mca, skipped in (("@@@E@", True), ("GGGEG", False), ("@@E@@", False), ("@@@EG", False)):
+      with self.subTest(mca=mca):
+        self.backend.send_command.reset_mock()
+        self._ree(mca=mca)
+        await self.backend.setup()
+        self.assertEqual(self.backend.initialization_skipped, skipped)
 
   async def test_force_initialization(self):
     self._ree()

@@ -550,6 +550,8 @@ class EVOBackend(TecanLiquidHandler):
     if codes is None or (self.arms and module not in (EVOBackend.LIHA, EVOBackend.MCA,
                                                        EVOBackend.ROMA)):
       codes = self.KIND_INITIALIZED_CODES[self._arm_kind(module)]
+    if self._arm_kind(module) == evo_arms.ArmKind.MCA and text[3:4] == "E":
+      text = text[:3] + text[4:]  # X, Y, Z, G, plunger: G (gripper) not installed (5), as on LHA-012
     return all(ord(c) - 64 in codes for c in text)
 
   async def setup(self, skip_initialization: bool = False, force_initialization: bool = False):
@@ -1837,12 +1839,19 @@ class EVOBackend(TecanLiquidHandler):
     Needed once after power-on: PLR ``setup()`` sends ``PIA``, which does not
     initialize the plunger. Requires the head at travel height and no tips.
     """
-    here = await self.mca_position()
-    if here[2] != mca.Z_TRAVEL:
-      raise RuntimeError(f"MCA must be at travel height Z {mca.Z_TRAVEL} for head drive init (Z={here[2]})")
+    # The Z range and the gripper differ per instrument: RPA5 2370 + G 1284 (LHA-016),
+    # 2373 + G 1280 (LHA-011), 2368 and no G axis (LHA-012).
+    ranges = (await self._mca_send("RPA", [5]))["data"]
+    here = (await self._mca_send("RPA", [0]))["data"]
+    if len(ranges) < 3 or len(here) < 3:
+      raise TecanError(f"unexpected MCA RPA response {ranges!r} / {here!r}", EVOBackend.MCA, 0)
+    if here[2] != ranges[2]:
+      raise RuntimeError(f"MCA must be at travel height Z {ranges[2]} for head drive init (Z={here[2]})")
     if self.head96 and any(t.has_tip for t in self.head96.values()):
       raise RuntimeError("remove MCA tips before initializing the head drive")
-    await self._mca_execute(mca.plan_initialize_head_drive(self._mca_plunger()))
+    await self._mca_execute(mca.plan_initialize_head_drive(
+      self._mca_plunger(), gripper_open=ranges[3] if len(ranges) > 3 else None
+    ))
 
   async def mca_move_xyz(self, x: Optional[int] = None, y: Optional[int] = None, z: Optional[int] = None):
     """Move the MCA in firmware units. XY moves happen at Z travel height."""
@@ -2326,9 +2335,9 @@ class Mca(EVOArm):
     data = resp["data"]
     # MCA RPA returns list of ints for X, Y, Z, G
     data_int = [int(v) for v in data]  # type: ignore[return-value]
-    if len(data_int) < 4:
+    if len(data_int) < 3:
       raise ValueError(f"Unexpected RPA response length: {len(data_int)}")
-    return data_int[:4]  # X, Y, Z, G
+    return data_int[:4]  # X, Y, Z, G; only X, Y, Z from an MCA without a gripper
 
   async def report_x_param(self, param: int) -> int:
     """Report current parameter for X-axis.

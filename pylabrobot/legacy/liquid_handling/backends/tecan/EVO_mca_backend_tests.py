@@ -18,6 +18,7 @@ class FakeController:
 
   def __init__(self):
     self.mca = [6000, 1000, mca.Z_TRAVEL, 690]
+    self.mca_range = [15371, 2942, 2370, 1284]  # RPA5, LHA-016
     self.plunger = 50000
     self.x = {"C5": 45, "C1": 9000}
     self.sent = []
@@ -31,7 +32,7 @@ class FakeController:
     if module == "W1":
       if command == "RPA":
         sel = params[0]
-        return {"module": "W1", "data": list(self.mca) if sel == 0 else [4999, 3512, 1200, 400]}
+        return {"module": "W1", "data": list(self.mca) if sel == 0 else list(self.mca_range)}
       if command == "PAA":
         for i, v in enumerate(params):
           if v is not None:
@@ -212,7 +213,20 @@ class McaBackendTests(_TipDiameter, unittest.IsolatedAsyncioTestCase):
     self.fake.mca[2] = 1500
     with self.assertRaisesRegex(RuntimeError, "travel height"):
       await self.backend.mca_initialize_head_drive()
-    self.assertEqual([c for c, _ in self.w1()], ["RPA"])
+    self.assertEqual([c for c, _ in self.w1()], ["RPA", "RPA"])
+
+  async def test_head_drive_init_other_z_range_and_no_gripper(self):
+    # LHA-011: Z range 2373, G 1280. LHA-012: 2368 and no G axis (REE GGGEG, three-value RPA).
+    for ranges, g in (([10669, 2957, 2373, 1280], [("PAA", [None, None, None, 1280])]),
+                      ([15377, 2965, 2368], [])):
+      self.fake.sent.clear()
+      self.fake.mca_range = ranges
+      self.fake.mca = [1000, 1000] + ranges[2:]
+      await self.backend.mca_initialize_head_drive()
+      sent = self.w1()
+      self.assertEqual([c for c in sent if c[0] == "PAA"], g)
+      self.assertEqual([c for c, _ in sent if c not in ("RPA", "PAA")],
+                       ["PID", "ASH", "ASH", "SLP", "PPA"])
 
   async def test_move_to_resource(self):
     await self.backend.mca_move_to(self.troughs[9])

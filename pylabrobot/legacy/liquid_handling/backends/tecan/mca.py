@@ -255,16 +255,18 @@ class Plan:
 G_INIT_OPEN = 1284  # gripper fully open (G range) before head drive init, as EVOware does
 
 
-def plan_initialize_head_drive(plunger: PlungerState) -> Plan:
+def plan_initialize_head_drive(plunger: PlungerState, gripper_open: Optional[int] = G_INIT_OPEN) -> Plan:
   """Plunger (head drive) initialization as in EVOware's full initialization.
 
   ``PIA`` initializes X/Y/Z/G but not the plunger (manual p.34); without this,
   ``PPA``/``PPR`` fail with error 7. EVOware: open G fully, ``PID`` (plunger to
   its upper limit), ``ASH0`` twice (default TeServo parameters), plunger to ready.
-  Run only with the head raised and no tips loaded.
+  Run only with the head raised and no tips loaded. ``gripper_open`` is this MCA's G range
+  (RPA5), or None for an MCA without a gripper (G axis not installed): G is then left out.
   """
   plan = Plan()
-  plan.add("PAA", None, None, None, G_INIT_OPEN)
+  if gripper_open is not None:
+    plan.add("PAA", None, None, None, gripper_open)
   plan.add("PID")
   plan.add("ASH", 0)
   plan.add("ASH", 0)
