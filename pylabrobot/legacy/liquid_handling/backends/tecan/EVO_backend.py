@@ -1324,6 +1324,17 @@ class EVOBackend(TecanLiquidHandler):
     else:
       detected = await self._liha_report("RPZ", 0)
     await self._liha_execute(plan.finish(detected), use_channels)
+    bottom = geo.z(site, "z_max", diti)
+    # where the surface was (detected: RPZ after MDT; known: the given heights), for run records
+    self.liha_last_surface = {
+      "detected": plan.known is None,
+      "z_max": bottom,
+      "z": {c: int(detected[c]) for c in use_channels},
+      "height_mm": {
+        c: (int(surface[c]) - bottom) / 10 if surface is not None else (int(detected[c]) - bottom) / 10
+        for c in use_channels
+      },
+    }
     for channel in use_channels:
       # multi: (still to dispense, class, aspirated volume); the excess is not counted
       # the dispense looks the class up again: by name, or the class object passed here
@@ -1341,9 +1352,16 @@ class EVOBackend(TecanLiquidHandler):
     Dispenses everything the channels aspirated (EVOware dispenses all but the system trailing air
     gap), so ``volume`` must equal the aspirated volume; after a multi-pipetting aspirate
     (``aspirate(multi=True)``) a portion of what is left, as a free dispense.
+
+    ``op.liquid_height`` (mm above the labware's z_max, on every op or none): a free dispense with
+    the tips at that height instead of the labware's z_dispense, e.g. a few mm above the liquid
+    already in the well (``liha.plan_dispense(z=...)``); refused with a wet-contact class.
     """
     self._liha_mixed = None
-    volume = self._liha_check_ops(ops)
+    volume = self._liha_check_ops(ops, allow_height=True)
+    heights = [op.liquid_height for op in ops]
+    if any(h is None for h in heights) and any(h is not None for h in heights):
+      raise ValueError("LiHa liquid_height: give it on every channel or on none")
     site, column, row, tips = self._liha_target(ops, use_channels, trough_column, row_stride=True)
     stride = self._liha_last_stride
     contents = self._liha_contents()
@@ -1370,8 +1388,16 @@ class EVOBackend(TecanLiquidHandler):
     diti = self._liha_diti(ops)
     await self._liha_require_tips(use_channels, mounted=True)
     plunger = await self._liha_report("RPP", 0)
+    z = None
+    if heights[0] is not None:
+      bottom = geo.z(site, "z_max", diti)
+      z = [geo.z_range] * geo.machine.tip_count
+      for channel, h in zip(use_channels, heights):
+        if not (math.isfinite(float(h)) and h >= 0):
+          raise ValueError(f"liquid_height must be >= 0 mm, got {h}")
+        z[channel] = bottom + round(10 * float(h))
     plan = liha.plan_dispense(
-      geo, lc, site, column, row, tips, diti, plunger, stride, volume if multi else None
+      geo, lc, site, column, row, tips, diti, plunger, stride, volume if multi else None, z=z
     )
     for channel in use_channels:
       contents[channel] = UNKNOWN

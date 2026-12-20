@@ -508,12 +508,6 @@ class LihaOperationTests(_Backend):
     ]:
       with self.subTest(what), self.assertRaisesRegex(NotImplementedError, what):
         await self.lh.aspirate(self.plate["A1:H1"], vols=[100] * 8, **kwargs)
-    # liquid_height is for aspirating without detection; a dispense refuses it
-    with self.assertRaisesRegex(NotImplementedError, "liquid_height"):
-      await self.backend.dispense(
-        [SingleChannelDispense(resource=w, offset=Coordinate.zero(), tip=None, volume=100,
-                               flow_rate=None, liquid_height=2, blow_out_air_volume=None, mix=None)
-         for w in self.plate["A1:H1"]], list(range(8)))
     with self.assertRaisesRegex(NotImplementedError, "same volume"):
       await self.lh.aspirate(self.plate["A1:H1"], vols=[100] * 7 + [50])
     with self.assertRaisesRegex(NotImplementedError, "consecutive rows"):
@@ -737,6 +731,31 @@ class LihaOperationTests(_Backend):
     for heights in ([0.0] * 8, [20.0] * 7 + [None], [500.0] * 8):
       with self.assertRaises(ValueError, msg=str(heights)):
         await self.lh.aspirate([trough] * 8, vols=[150] * 8, spread="custom", liquid_height=heights)
+    self.assertEqual(self.moves(), [])
+
+  async def test_free_dispense_at_a_given_height(self):
+    """liquid_height on a free dispense: the tips go to z_max + height, not to z_dispense."""
+    await self.lh.pick_up_tips(self.rack["A1:H1"])
+    await self.lh.aspirate([self.trough.get_item(0)] * 8, vols=[150] * 8, spread="custom")
+    surface = self.backend.liha_last_surface
+    self.assertTrue(surface["detected"])
+    self.assertEqual(sorted(surface["z"]), list(range(8)))
+    for c in range(8):
+      self.assertEqual(surface["height_mm"][c], (surface["z"][c] - surface["z_max"]) / 10)
+    self.fake.sent.clear()
+    heights = [5.0, 5.0, 5.5, 5.5, 6.0, 6.0, 6.5, 6.5]
+    await self.lh.dispense(self.plate["A1:H1"], vols=[150] * 8, liquid_height=heights)
+    bottom = self.geo.z(PLATE, "z_max", DITI)
+    z = [bottom + round(10 * h) for h in heights]
+    paa = [c for c in self.c5("PAA")]
+    self.assertTrue(paa[-1].endswith(",".join(map(str, z))), paa)
+    self.assertEqual(self.fake.plunger, [self.fake.plunger[0]] * 8)
+    # refused before anything moves: below z_max, above z_start, on some channels only
+    await self.lh.aspirate([self.trough.get_item(0)] * 8, vols=[150] * 8, spread="custom")
+    self.fake.sent.clear()
+    for bad in ([-1.0] * 8, [500.0] * 8, [5.0] * 7 + [None]):
+      with self.assertRaises(ValueError, msg=str(bad)):
+        await self.lh.dispense(self.plate["A1:H1"], vols=[150] * 8, liquid_height=bad)
     self.assertEqual(self.moves(), [])
 
   async def test_liha_box_carries_its_correction(self):

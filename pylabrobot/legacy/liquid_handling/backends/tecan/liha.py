@@ -954,6 +954,7 @@ def plan_dispense(
   plunger: Sequence[int],
   row_stride: int = 1,
   multi_volume: Optional[float] = None,
+  z: Optional[Sequence[int]] = None,
 ) -> DispensePlan:
   """EVOware "Dispense", single mode: free dispense at z_dispense, or wet contact (liquid detection,
   MET, then tracking up). Dispenses everything above the STAG (``dispense_steps``); ``plunger`` is the
@@ -963,7 +964,11 @@ def plan_dispense(
 
   ``multi_volume``: a portion of a multi-pipetting aspirate (``plan_aspirate(multi=True)``): that
   many uL per tip, uncalibrated, free dispense only, the rest stays in the tip (logged: 50 uL ->
-  MTR-150, otherwise as the single free dispense)."""
+  MTR-150, otherwise as the single free dispense).
+
+  ``z``: a free dispense at these Z per tip 1..n (firmware units, e.g. the labware's z_max + 10 * a
+  height in mm above the liquid; only the values of ``tips`` are used) instead of the labware's
+  z_dispense. Not with a wet-contact class; refused below z_max or above z_start."""
   if multi_volume is not None:
     geo.machine.validate_volume(multi_volume)
   n = geo.machine.tip_count
@@ -1004,9 +1009,21 @@ def plan_dispense(
     geo.machine.validate_volume(steps[t - 1] / geo.machine.steps_per_ul)
   speed, breakoff = fw.speed(m.dispense_speed), fw.speed(m.breakoff_speed)
   plan = Plan()
+  if z is not None:
+    if lc.dispense_lld:
+      raise NotImplementedError(f"{lc.name}: a dispense Z is for free dispense classes only")
+    if len(z) != n:
+      raise ValueError(f"z must have {n} values")
+    bottom, top = geo.lowest(site, diti), geo.z(site, "z_start", diti)
+    for t in tips:
+      if not bottom <= int(z[t - 1]) <= top:
+        raise ValueError(f"tip {t}: dispense Z {z[t - 1]} outside {bottom} .. z_start {top}")
   if not lc.dispense_lld:
-    z = geo.z(site, "z_dispense", diti)
-    _move(plan, geo, pos, _each(n, tips, z, geo.z_range), ssm_first=False)
+    if z is None:
+      zs = _each(n, tips, geo.z(site, "z_dispense", diti), geo.z_range)
+    else:
+      zs = _per_tip(n, tips, [int(v) for v in z], geo.z_range)
+    _move(plan, geo, pos, zs, ssm_first=False)
     plan.add("RTS")
     plan.add("SEP", *_each(n, tips, speed))
     plan.add("SPP", *_each(n, tips, breakoff))
