@@ -103,8 +103,12 @@ def resolve_deck_geometry(
     raise ValueError(f"{resource.name} has no tip positions or item grid")
   rear = holder.get_size_y() - resource.location.y
   levels = {}
-  for which in ("z_max", "z_start", "z_dispense", "area"):
-    value = getattr(resource, which)
+  for which, value in (
+    ("z_max", resource.z_max),
+    ("z_start", resource.z_start),
+    ("z_dispense", resource.z_dispense),
+    ("area", resource.area),
+  ):
     if value is None:
       if heights:
         raise ValueError(f"{resource.name} defines no {which}")
@@ -126,7 +130,7 @@ def resolve_deck_geometry(
     0 if tip_volume is None else tip_volume,
     0 if tip_length is None else tip_length,
     count,
-    round(10 * getattr(resource, "bottom_clearance", 0)),
+    round(10 * resource.bottom_clearance) if isinstance(resource, TecanPlate) else 0,
   )
   return grid, site_index, c, labware
 

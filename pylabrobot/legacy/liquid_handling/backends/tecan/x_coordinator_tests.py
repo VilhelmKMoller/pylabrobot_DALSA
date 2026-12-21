@@ -33,6 +33,7 @@ class FakeEvo:
     self.lag = lag
     self.pending = {}
     self.sent = []
+    self.in_motion_at_send = []
     self.stuck = set()
     self.drift = None  # (module, delta) applied on next read of that module
     self.jitter = None  # random.Random -> readbacks of X are +-1 around the true value
@@ -59,7 +60,6 @@ class FakeEvo:
   async def send_command(self, module, command, params=None, **kwargs):
     self.sent.append((module, command, params))
     if command in ("PAX", "PAA", "PAZ"):
-      self.in_motion_at_send = getattr(self, "in_motion_at_send", [])
       self.in_motion_at_send.append((module, command, dict(self.pending)))
     if command in ("RPX", "RPA", "RPZ"):
       self._advance(module)

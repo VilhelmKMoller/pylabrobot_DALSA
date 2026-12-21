@@ -34,8 +34,14 @@ class TranscriptIO:
     self.io = io
     self.transcript = transcript
 
-  def __getattr__(self, name):
-    return getattr(self.io, name)
+  async def setup(self, *args, **kwargs):
+    return await self.io.setup(*args, **kwargs)
+
+  async def stop(self):
+    return await self.io.stop()
+
+  def serialize(self):
+    return self.io.serialize()
 
   async def write(self, data, *args, **kwargs):
     self.transcript.record("tx", hex=bytes(data).hex())  # durable before sending
@@ -71,7 +77,7 @@ class SupervisedXCoordinator:
                transcript, exclusive_control):
     if exclusive_control is not True or not callable(approve) or not callable(confirm_completed):
       raise ValueError("exclusive control and both callbacks are required")
-    if not isinstance(lock, asyncio.Lock) or not callable(getattr(transcript, "record", None)):
+    if not isinstance(lock, asyncio.Lock) or not isinstance(transcript, DurableTranscript):
       raise ValueError("shared lock and durable transcript are required")
     if isinstance(backend.io, TranscriptIO):
       raise ValueError("transport is already wrapped")

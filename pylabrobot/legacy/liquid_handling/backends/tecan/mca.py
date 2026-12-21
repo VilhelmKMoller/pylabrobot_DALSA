@@ -39,6 +39,9 @@ from pylabrobot.legacy.liquid_handling.backends.tecan.labware_records import (
   Placement,
 )
 from pylabrobot.resources import Coordinate, Resource, TipRack
+from pylabrobot.resources.carrier import Carrier
+from pylabrobot.resources.tecan.tecan_resource import TecanResource
+from pylabrobot.resources.tecan.tip_racks import TecanTipRack
 
 Command = Tuple[str, List[Optional[int]]]  # (firmware command, params)
 
@@ -71,10 +74,9 @@ TIP_MAX_VOLUME: Dict[str, float] = {"DiTi 200ul MCA96": 200.0, "DiTi 50ul MCA96"
 
 
 def evoware_name(resource: Resource) -> str:
-  explicit = getattr(resource, "evoware_name", None)
-  if explicit:
-    return explicit
-  model = getattr(resource, "model", None) or ""
+  if isinstance(resource, TecanTipRack) and resource.evoware_name:
+    return resource.evoware_name
+  model = resource.model or ""
   return EVOWARE_NAMES.get(model, model.replace("_", " "))
 
 
@@ -117,9 +119,9 @@ class McaGeometry:
     labware = self.labware_resource(resource)
     holder = labware.parent
     carrier = holder.parent if holder is not None else None
-    sites = getattr(carrier, "sites", None)
-    if carrier is None or not sites:
+    if not (isinstance(carrier, Carrier) and isinstance(carrier, TecanResource)) or not carrier.sites:
       raise ValueError(f"{labware.name} is not on a carrier site")
+    sites = carrier.sites
     index = next((i for i, s in sites.items() if s is holder), None)
     if index is None:
       raise ValueError(f"{labware.name}: carrier site not found")
@@ -155,7 +157,7 @@ class McaGeometry:
   def z(self, resource: Resource, which: str, tip_length: int = 0) -> int:
     """Firmware Z for labware height ``which`` (z_travel/z_start/z_dispense/z_max)."""
     p = self.placement(resource)
-    z = self.offsets.z + p.carrier.z + tip_length - getattr(p.labware, which)
+    z = self.offsets.z + p.carrier.z + tip_length - p.labware.height(which)
     return int(z + round(10 * self._correction(resource).z))
 
   def g_open(self, resource: Resource) -> int:

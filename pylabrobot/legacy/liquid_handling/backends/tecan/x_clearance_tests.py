@@ -65,11 +65,11 @@ class PlannerTests(unittest.TestCase):
     with self.assertRaises(TypeError):
       state.positions["left"] = xc.Observation(99, 10, True)
     with self.assertRaises(FrozenInstanceError):
-      setattr(planner, "arms", ())
+      planner.arms = ()  # type: ignore[misc]
     with self.assertRaises(FrozenInstanceError):
-      setattr(planner.arms[0], "left", 0)
+      planner.arms[0].left = 0  # type: ignore[misc]
     with self.assertRaises(FrozenInstanceError):
-      setattr(state.positions["left"], "x", 0)
+      state.positions["left"].x = 0  # type: ignore[misc]
 
   def test_rejects_untrustworthy_incomplete_stale_or_invalid_snapshots(self):
     planner = xc.Planner((arm(), arm("right", 42, "RoMa")), 1, 2, lambda: 10)

@@ -334,8 +334,7 @@ class LihaGeometry:
     if which not in HEIGHTS:
       raise ValueError(f"unknown labware height {which!r}")
     offset = self.machine.tip_offset if diti is None else self.tip_length(diti)
-    height: int = getattr(lw, which)
-    return self.z_range + carrier.z + site.z - height + offset + self._correction(where)[2]
+    return self.z_range + carrier.z + site.z - lw.height(which) + offset + self._correction(where)[2]
 
   def lowest(self, where: LihaSite, diti: Optional[str] = None) -> int:
     """Z the tips must not go below when they search for liquid, aspirate or mix: the labware's z_max

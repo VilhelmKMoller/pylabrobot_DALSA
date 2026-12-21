@@ -45,6 +45,19 @@ class EvowareLabware:
   bottom_clearance: int = 0
   """The LiHa's tips stay this far (1/10 mm) above z_max. Not an EVOware field."""
 
+  def height(self, which: str) -> int:
+    """The height named ``which``: z_travel, z_start, z_dispense or z_max."""
+    heights = {
+      "z_travel": self.z_travel,
+      "z_start": self.z_start,
+      "z_dispense": self.z_dispense,
+      "z_max": self.z_max,
+    }
+    height = heights[which]
+    if height is None:
+      raise ValueError(f"{self.name} defines no {which}")
+    return height
+
 
 @dataclass(frozen=True)
 class ArmOffsets:

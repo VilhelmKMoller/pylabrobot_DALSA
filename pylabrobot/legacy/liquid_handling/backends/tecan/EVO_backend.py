@@ -5,6 +5,7 @@ import math
 from abc import ABCMeta, abstractmethod
 from dataclasses import dataclass, field
 from typing import (
+  TYPE_CHECKING,
   Dict,
   List,
   Mapping,
@@ -45,6 +46,7 @@ from pylabrobot.legacy.liquid_handling.backends.tecan import evo_arms, x_layout
 from pylabrobot.legacy.liquid_handling.errors import ChannelizedError
 from pylabrobot.resources.errors import HasTipError, NoTipError
 from pylabrobot.resources.itemized_resource import ItemizedResource
+from pylabrobot.resources.tecan.tip_racks import TecanTipRack
 from pylabrobot.legacy.liquid_handling.standard import (
   Drop,
   DropTipRack,
@@ -71,6 +73,10 @@ from pylabrobot.resources import (
   TipSpot,
   Trash,
 )
+
+if TYPE_CHECKING:
+  from pylabrobot.legacy.liquid_handling.backends.tecan.x_backend_planner import BackendXPlanner
+  from pylabrobot.legacy.liquid_handling.backends.tecan.x_coordinator import EvoXCoordinator
 
 T = TypeVar("T")
 
@@ -237,6 +243,17 @@ class EVOBackend(TecanLiquidHandler):
   _liha_last_stride: int = 1
   # True when the last setup() left the arms as they were because they were all initialized.
   initialization_skipped: bool = False
+  # Set by ``setup`` or on first use.
+  _z_range: Optional[int] = None
+  _x_backend_planner: Optional["BackendXPlanner"] = None
+  _x_coordinator: Optional["EvoXCoordinator"] = None
+  _liha_fw: Optional[LihaFirmware] = None
+  _liha_contents_state: Optional[Dict[int, object]] = None
+  _liha_conductive_state: Optional[Dict[int, Optional[bool]]] = None
+  _liha_ditis_state: Optional[Dict[int, str]] = None
+  _deck_geometry_obj: Optional[DeckGeometry] = None
+  _mca_geometry_obj: Optional["mca.McaGeometry"] = None
+  _mca_plunger_state: Optional["mca.PlungerState"] = None
 
   def __init__(
     self,
@@ -360,7 +377,7 @@ class EVOBackend(TecanLiquidHandler):
     """
     from .x_backend_planner import BackendXPlanner
 
-    if not hasattr(self, "_x_backend_planner"):
+    if self._x_backend_planner is None:
       self._x_backend_planner = BackendXPlanner(self, planner)
     return await self._x_backend_planner.request(planner, name, target)
 
@@ -373,7 +390,7 @@ class EVOBackend(TecanLiquidHandler):
     from .x_coordinator import EvoXCoordinator
     from .x_layout import EVO_Z_TRAVEL, evo_planner
 
-    if getattr(self, "_x_coordinator", None) is None:
+    if self._x_coordinator is None:
       planner = kwargs.pop("planner", None) or evo_planner()
       kwargs.setdefault("z_travel", EVO_Z_TRAVEL)
       self._x_coordinator = EvoXCoordinator(self, planner, **kwargs)
@@ -824,7 +841,7 @@ class EVOBackend(TecanLiquidHandler):
 
   def _check_deck_size(self, roma_range: int) -> None:
     """Refuse a Tecan deck of another EVO size than the instrument (from the RoMa's X range)."""
-    deck = getattr(self, "_deck", None)
+    deck = self._deck
     instrument_size_x = x_layout.evo_size_from_roma_range(roma_range)
     if not isinstance(deck, TecanDeck) or instrument_size_x is None:
       return
@@ -870,7 +887,7 @@ class EVOBackend(TecanLiquidHandler):
   # they can only drop their DiTis.
 
   def _liha_firmware(self) -> LihaFirmware:
-    fw = getattr(self, "_liha_fw", None)
+    fw = self._liha_fw
     if fw is None or fw.num_tips != self.num_channels:
 
       async def sender(module: str, command: str, params: List[Optional[int]]):
@@ -917,11 +934,9 @@ class EVOBackend(TecanLiquidHandler):
   def _liha_contents(self) -> Dict[int, object]:
     """Per channel: None (only air), ``(volume, liquid class name)``, ``(volume left, class name,
     aspirated volume)`` after a multi-pipetting aspirate, or ``UNKNOWN``."""
-    contents: Optional[Dict[int, object]] = getattr(self, "_liha_contents_state", None)
-    if contents is None:
-      contents = {}
-      self._liha_contents_state = contents
-    return contents
+    if self._liha_contents_state is None:
+      self._liha_contents_state = {}
+    return self._liha_contents_state
 
   def _liha_lc(self, name, volume: float):
     return self.liquid_classes.liha(name or LIHA_DEFAULT_CLASS, volume)
@@ -989,7 +1004,7 @@ class EVOBackend(TecanLiquidHandler):
       raise NotImplementedError("LiHa operations on more than one labware at a time")
     lw = labware.pop()
     site = self._liha_site(lw)
-    items = getattr(lw, "num_items", 0)
+    items = lw.num_items if isinstance(lw, ItemizedResource) else 0
     if items == 1:
       for op in ops:
         if op.offset.x != 0 or op.offset.z != 0:
@@ -1082,7 +1097,7 @@ class EVOBackend(TecanLiquidHandler):
     Marie_tranfer_hangingtips2.esc)."""
     diti = self._liha_diti(ops)
     rack = self.mca_geometry.labware_resource(ops[0].resource)
-    holds = getattr(rack, "liha_diti", None) or site.labware
+    holds = (rack.liha_diti if isinstance(rack, TecanTipRack) else None) or site.labware
     if diti != holds:
       raise ValueError(f"tip {diti!r} does not belong to rack {site.labware!r} (holds {holds!r})")
     return diti
@@ -1165,16 +1180,14 @@ class EVOBackend(TecanLiquidHandler):
     for op, channel in zip(ops, use_channels):
       self._liha_contents()[channel] = None
       self._liha_ditis()[channel] = diti
-      self._liha_conductive()[channel] = getattr(op.tip, "is_conductive", None)
+      self._liha_conductive()[channel] = op.tip.is_conductive
 
   def _liha_conductive(self) -> Dict[int, Optional[bool]]:
     """Per channel: whether the mounted DiTi is conductive (``Tip.is_conductive``; None = unknown),
     recorded by ``pick_up_tips``."""
-    state: Optional[Dict[int, Optional[bool]]] = getattr(self, "_liha_conductive_state", None)
-    if state is None:
-      state = {}
-      self._liha_conductive_state = state
-    return state
+    if self._liha_conductive_state is None:
+      self._liha_conductive_state = {}
+    return self._liha_conductive_state
 
   def _liha_require_conductive(self, use_channels: List[int], what: str):
     """Refuse a step with liquid level detection on channels whose DiTis are known to be
@@ -1189,11 +1202,9 @@ class EVOBackend(TecanLiquidHandler):
 
   def _liha_ditis(self) -> Dict[int, str]:
     """EVOware DiTi labware mounted per channel (recorded by ``pick_up_tips``)."""
-    ditis: Optional[Dict[int, str]] = getattr(self, "_liha_ditis_state", None)
-    if ditis is None:
-      ditis = {}
-      self._liha_ditis_state = ditis
-    return ditis
+    if self._liha_ditis_state is None:
+      self._liha_ditis_state = {}
+    return self._liha_ditis_state
 
   async def drop_tips(self, ops: List[Drop], use_channels: List[int], slow_x: bool = True):
     """EVOware "Drop DiTis" into the DiTi waste chute, or "Set DiTis Back" into a DiTi rack.
@@ -1519,7 +1530,7 @@ class EVOBackend(TecanLiquidHandler):
   def labware_correction(self, labware: Resource, arm: str) -> Coordinate:
     """This instrument's correction (mm, PLR axes) for ``arm`` ("liha" or "mca") on ``labware``,
     from ``labware_corrections``: the entry for its name, else for its model."""
-    for key in (labware.name, getattr(labware, "model", None)):
+    for key in (labware.name, labware.model):
       for c in self.labware_corrections.get(key or "", ()):
         if c.arm in (None, arm):
           return Coordinate(c.dx, c.dy, c.dz)
@@ -1529,7 +1540,7 @@ class EVOBackend(TecanLiquidHandler):
 
   def _liha_geometry(self) -> "liha.LihaGeometry":
     """LiHa positions from the PLR deck, with the machine values given to the backend."""
-    if getattr(self, "_z_range", None) is None:
+    if self._z_range is None:
       raise RuntimeError("LiHa Z range unknown, forgot to call `setup`?")
     machine = liha.LihaMachine(
       self.num_channels,
@@ -1562,7 +1573,7 @@ class EVOBackend(TecanLiquidHandler):
     up (the instrument did not confirm the pickup, e.g. error 25 although RTS shows the DiTi: it
     may sit badly; EVOware's retry then fails with 27), so they are not in PLR's tip tracking."""
     cause = exc if isinstance(exc, TecanLihaError) else exc.__cause__
-    mounted = getattr(cause, "mounted_tips", None)
+    mounted = cause.mounted_tips if isinstance(cause, TecanLihaError) else None
     if mounted:
       channels = [c for c in range(self.num_channels) if mounted >> c & 1]
       exc.add_note(
@@ -1597,7 +1608,7 @@ class EVOBackend(TecanLiquidHandler):
       raise ChannelizedError(
         {c: HasTipError(f"LiHa channel {c} still has its DiTi (RTS {after['data'][0]:08b})") for c in still}
       )
-    head = getattr(self, "_head", None) or {}
+    head = self._head or {}
     for channel in channels:
       self._liha_contents()[channel] = None
       self._liha_ditis().pop(channel, None)
@@ -1662,7 +1673,7 @@ class EVOBackend(TecanLiquidHandler):
   @property
   def deck_geometry(self) -> DeckGeometry:
     """EVOware positions of the labware on the deck, computed from the PLR resources."""
-    geo: Optional[DeckGeometry] = getattr(self, "_deck_geometry_obj", None)
+    geo = self._deck_geometry_obj
     if geo is None or geo.deck is not self.deck:
       geo = DeckGeometry(self.deck, {"MCA": self.mca_offsets})
       self._deck_geometry_obj = geo
@@ -1671,7 +1682,7 @@ class EVOBackend(TecanLiquidHandler):
   @property
   def mca_geometry(self) -> "mca.McaGeometry":
     """MCA positions of the labware on the deck."""
-    geo: Optional[mca.McaGeometry] = getattr(self, "_mca_geometry_obj", None)
+    geo = self._mca_geometry_obj
     if geo is None or geo.config is not self.deck_geometry:
       geo = mca.McaGeometry(self.deck_geometry, correction=self._mca_correction)
       self._mca_geometry_obj = geo
@@ -1681,7 +1692,7 @@ class EVOBackend(TecanLiquidHandler):
     return self.liquid_classes.mca(name or mca.DEFAULT_CLASS[mca.tip_rack_name(tip_model)], volume)
 
   def _mca_plunger(self) -> "mca.PlungerState":
-    if getattr(self, "_mca_plunger_state", None) is None:
+    if self._mca_plunger_state is None:
       self._mca_plunger_state = mca.PlungerState()
     return self._mca_plunger_state
 
@@ -1723,7 +1734,7 @@ class EVOBackend(TecanLiquidHandler):
 
   @staticmethod
   def _mca_tip_model(tips) -> str:
-    models = {getattr(t, "model", None) for t in tips if t is not None}
+    models = {t.model for t in tips if t is not None}
     if len(models) != 1 or None in models:
       raise ValueError(f"MCA needs one known tip type on all channels, got {models}")
     return models.pop()

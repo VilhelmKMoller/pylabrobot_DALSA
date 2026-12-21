@@ -112,6 +112,8 @@ class TecanTipRack(TipRack, TecanResource):
     self.area = area
     self.z_travel = z_travel
     self.evoware_name = evoware_name
+    self.liha_diti: Optional[str] = None
+    """The labware whose LiHa DiTis this rack holds, when not its own."""
     self.conductive_columns: Optional[Tuple[int, ...]] = (
       tuple(conductive_columns) if conductive_columns is not None else None
     )
@@ -124,10 +126,12 @@ class TecanTipRack(TipRack, TecanResource):
       "z_max": self.z_max,
       "area": self.area,
     }
-    for key in ("z_travel", "evoware_name", "conductive_columns"):
-      value = getattr(self, key)
-      if value is not None:
-        data[key] = list(value) if isinstance(value, tuple) else value
+    if self.z_travel is not None:
+      data["z_travel"] = self.z_travel
+    if self.evoware_name is not None:
+      data["evoware_name"] = self.evoware_name
+    if self.conductive_columns is not None:
+      data["conductive_columns"] = list(self.conductive_columns)
     return data
 
 

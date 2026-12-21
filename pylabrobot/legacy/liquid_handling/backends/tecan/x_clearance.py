@@ -122,15 +122,16 @@ class Planner:
         raise ValueError("unsupported arm kind")
       names.add(arm.name)
       modules.add(arm.module)
-      for label in ("left", "right", "minimum", "maximum"):
-        _finite(getattr(arm, label), label)
+      _finite(arm.left, "left")
+      _finite(arm.right, "right")
+      _finite(arm.minimum, "minimum")
+      _finite(arm.maximum, "maximum")
       if arm.left < 0 or arm.right < 0 or arm.left + arm.right <= 0:
         raise ValueError("extents must be nonnegative with positive total width")
       _finite(arm.left + arm.right, "total width")
       if arm.minimum > arm.maximum:
         raise ValueError("inverted reference-X limits")
-    for label in ("margin", "max_age"):
-      value = getattr(self, label)
+    for label, value in (("margin", self.margin), ("max_age", self.max_age)):
       _finite(value, label)
       if value <= 0:
         raise ValueError(f"{label} must be positive")
