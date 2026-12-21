@@ -2,7 +2,7 @@
 
 Pure functions that turn labware positions and parameters into LiHa (module C5) firmware
 command sequences, reproducing what EVOware sends for the same operation (run logs
-``AuditTrail/log/EVO_*.LOG``, see ``test_data/liha_logs``). Nothing here talks to hardware;
+``AuditTrail/log/EVO_*.LOG``). Nothing here talks to hardware;
 ``EVOBackend`` executes the commands.
 
 Positions are computed as EVOware computes them, from the PLR deck (``deck_geometry``) or from
@@ -207,7 +207,7 @@ class LihaGeometry:
   """LiHa positions as EVOware computes them, from the PLR deck (``DeckGeometry``) or from
   records looked up by EVOware name (a parsed Carrier.cfg).
 
-  Verified against 490 logged LiHa steps (``test_data/liha_logs/geometry_cases.json``):
+  Verified against 490 logged LiHa steps:
     X = 250 (grid - 1) + site_x + x1 - carrier_x + (column - 1) * column pitch
     Y(tip 1) = site_y + y1 - carrier_y + (row - 1) * row pitch - (tip - 1) * Y spacing
     Y spacing = row pitch (rounded) for 8-row labware, 90 for single-position labware

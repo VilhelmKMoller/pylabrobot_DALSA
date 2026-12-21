@@ -1,7 +1,6 @@
 """LiHa (C5) firmware layer for Tecan spec 392736 V1.80 ("Firmware Command Set LIHA").
 
-One method per command (generated into ``liha_firmware_commands.py`` from
-``test_data/liha_spec``). Every call goes through :meth:`LihaFirmware.encode`, which checks:
+One method per command (generated into ``liha_firmware_commands.py``). Every call goes through :meth:`LihaFirmware.encode`, which checks:
 
 - that the command is available: excluded commands (flash writes, calibration, machine configuration,
   service) do not exist here at all, by operator decision of 2026-11-21;

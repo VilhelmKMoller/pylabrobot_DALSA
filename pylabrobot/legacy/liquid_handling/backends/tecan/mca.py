@@ -2,7 +2,7 @@
 
 Pure functions that turn PLR resources and parameters into MCA firmware command
 sequences. The sequences reproduce what EVOware sends for the same operation
-(recorded USB captures, see ``test_data/mca_captures``). Nothing here talks to
+(recorded USB captures). Nothing here talks to
 hardware; ``EVOBackend`` executes the commands.
 
 Firmware references (MCA firmware manual 394562 V1.0): PAA p.35 (omitted axis =

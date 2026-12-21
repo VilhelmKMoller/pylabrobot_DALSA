@@ -244,7 +244,7 @@ def _subclass(lc: LiquidClass, volume: float, tip_type: str) -> LiquidSubClass:
 # --- LiHa -----------------------------------------------------------------------------------------
 #
 # Verified against EVOware LiHa run logs ("Water free dispense" and "Water wet contact", DiTi
-# sub-classes 3-15, 15-200, 200-1000 and 50-200 uL; test_data/liha_logs/liquid_class_cases.json).
+# sub-classes 3-15, 15-200, 200-1000 and 50-200 uL).
 # The LiHa dilutor moves in full steps (DiluterSteps per DilutorVolume: 3 steps/uL here) and its
 # speeds are set in half steps per second, so with s = steps per uL:
 #   volume V uL                -> PPR / MTR  round(s * V)
